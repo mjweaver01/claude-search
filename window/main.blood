@@ -19,9 +19,26 @@ const RESULTS_W: f32 = 460.0
 /// Everything above and below the list: 12 padding, the 34 box, two gaps of
 /// 8, the 16 footer, 12 padding. The list's height is the window's less this:
 /// `LIST_H` when the window opens.
-const CHROME_H: f32 = 90.0
+const CHROME_H: f32 = 188.0
 const FOOTER_H: f32 = 16.0
-const LIST_H: f32 = 590.0
+const LIST_H: f32 = 492.0
+
+/// The chart strip: a line of legend, the bars, and a line of dates.
+const CHART_HEAD_H: f32 = 16.0
+pub const PLOT_H: f32 = 56.0
+const CHART_AXIS_H: f32 = 11.0
+const MIN_W: f32 = 760.0
+const MIN_H: f32 = 420.0
+
+/// Room for every node in one frame: the bars alone can be 92 columns of
+/// up to eight nodes each.
+pub const NODES: u64 = 2048
+
+/// Colours for the four busiest repos, then gray for the rest. These come
+/// as a set checked for colour-blind readers, each mode against its own
+/// background, so the order matters: do not shuffle them.
+const INK_LIGHT: [u32; 5] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0x8e8e96]
+const INK_DARK: [u32; 5] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0x71717a]
 
 /// Wider than any one-line snippet, so the pieces of a row's line never wrap.
 const LINE_W: f32 = 4000.0
@@ -53,6 +70,14 @@ pub enum Msg {
     Reload,
     /// The main loop finished reading the sessions.
     Loaded { took_ns: u64 },
+    /// The pointer is over this bar of the chart, or over none (-1).
+    Hover { bar: i64 },
+    /// A click on a bar of the chart.
+    Bar { bar: u64 },
+    /// The main loop looked up whether the Mac is in dark mode.
+    System { dark: bool },
+    /// Cmd+D: switch between light and dark by hand.
+    FlipTheme,
 }
 
 pub struct State {
@@ -75,6 +100,16 @@ pub struct State {
     /// clipboard: read the sessions again, and copy this text if not empty.
     reload: bool = false,
     copy: str = "",
+    /// The numbers for the chart, counted again on each key.
+    chart: Chart = Chart {},
+    /// The bar under the pointer, or -1.
+    hover: i64 = -1,
+    dark: bool = true,
+    /// The size the window opens at.
+    open_w: f32 = WINDOW_W,
+    open_h: f32 = WINDOW_H,
+    /// True once Cmd+D chose a mode: the Mac's setting no longer changes it.
+    pinned: bool = false,
 }
 
 pub fn State.new(move claude_dir: str) -> State {
@@ -109,6 +144,7 @@ pub fn main() -> u8 {
                 state.reload = false
                 let started = std.perf.now_ns()
                 state.corpus = load(state.claude_dir, 1)
+                let _ = runner.send(mut state, .Main, .System { dark: system_dark() }, on)
                 let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
             }
             copy_out(mut runner, mut state)
@@ -128,8 +164,37 @@ pub fn copy_out(mut runner: ui.app.Runner<Win, Msg>, mut state: State) needs { u
     let _ = runner.send(mut state, .Main, .Copied { ok }, on)
 }
 
-pub fn shell(_state: State, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window(.Main, "Claude Search", WINDOW_W, WINDOW_H)
+/// True when the Mac is set to dark mode. `ui` has no call for this, so it
+/// looks in the Mac's own settings file, where the key "AppleInterfaceStyle"
+/// is present only in dark mode. A file that cannot be read means light.
+pub fn system_dark() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/Preferences/.GlobalPreferences.plist")
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    says_dark(data)
+}
+
+/// The key is followed by its value or by another key, never by "Switches":
+/// "AppleInterfaceStyleSwitchesAutomatically" is a different setting.
+pub fn says_dark(data: [u8]) -> bool {
+    let key = "AppleInterfaceStyle"
+    let at = std.bytes.find(data, 0, data.len(), key)
+    while at < data.len() {
+        at += key.len()
+        if !(at < data.len() && data[at] == 'S') { return true }
+        at = std.bytes.find(data, at, data.len(), key)
+    }
+    false
+}
+
+pub fn shell(state: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "Claude Search", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: state.open_w, h: state.open_h },
+            min: .Some(ui.Size { w: MIN_W, h: MIN_H }),
+        },
+        theme: if state.dark { .Dark } else { .Light },
+        capacity: NODES,
+    })
     sh.on_change { info => Msg.Resized { height: info.h } }
 }
 
@@ -140,7 +205,7 @@ pub fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
 /// The whole window. `draw` may run more than once for one frame, so it only
 /// reads the state: no searching and no files here.
 pub fn draw_window(state: State, mut v: ui.View<Msg>) {
-    let theme = ui.Theme.dark()
+    let theme = theme_of(state)
     let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
         v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
@@ -152,6 +217,7 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
         v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page_rows(state) })
         v.on_key(.Enter, ui.Mods {}, Msg.Copy)
         v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+        draw_chart(state, theme, mut v)
         v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
             draw_results(state, theme, mut v)
             draw_preview(state, theme, mut v)
@@ -159,6 +225,126 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
         draw_footer(state, theme, mut v)
     }
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
+    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.FlipTheme)
+}
+
+pub fn theme_of(state: State) -> ui.Theme {
+    if state.dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+/// The colour of a series of the chart in the current mode.
+pub fn ink_of(state: State, series: u64) -> ui.Color {
+    ui.Color.from_rgb(if state.dark { INK_DARK[series] } else { INK_LIGHT[series] }, 1.0)
+}
+
+/// The chart strip: who the colours are, the bars, and the dates under them.
+///
+/// Every bar is a column of plain boxes: an empty box that takes the room
+/// left over, then one box for each repo in the bar, then a thin mark that
+/// lights up under the bar holding the selected result. Layout does the
+/// arithmetic: the only number worked out here is each box's height.
+fn draw_chart(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let chart = state.chart
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let inks: Vec<ui.StyleId> = []
+    let tops: Vec<ui.StyleId> = []
+    for series in 0..SERIES {
+        let ink = ink_of(state, series)
+        inks.push(v.style(ui.Style { bg: .Some(ink), radius: 1.0 }))
+        tops.push(v.style(ui.Style { bg: .Some(ink), radii: .Some(ui.CornerRadii.new(3.0, 3.0, 1.0, 1.0)) }))
+    }
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.col("chart", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: CHART_HEAD_H }, gap: 12.0, align: .Center, style: clipped }) { mut v =>
+            for series in 0..SERIES {
+                if chart.bars == 0 || (series >= chart.names.len() && chart.totals[series] == 0) { continue }
+                v.row_ix(series, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.rect("swatch", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: inks[series] })
+                    v.text("name", short(chart.name(series)), plain)
+                    v.text("count", "${chart.totals[series]}", muted)
+                }
+            }
+            v.space()
+            v.text("readout", chart_note(state), muted)
+        }
+        let quiet = v.style(ui.Style { radius: 3.0 })
+        let lit = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.08)) })
+        let mark_off = v.style(ui.Style {})
+        let mark_on = v.style(ui.Style { bg: .Some(theme.text), radius: 1.0 })
+        let here = selected_bar(state)
+        v.row("bars", ui.Box { h: .Fixed { pt: PLOT_H } }) { mut v =>
+            for bar in 0..chart.bars {
+                let style = if bar.to_i64() == state.hover { lit } else { quiet }
+                v.col_ix(bar, ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(1.0, 0.0), style }) { mut v =>
+                    v.spacer("room", .Fill, .Fill)
+                    // The last series is on top, the busiest repo at the bottom.
+                    let on_top = true
+                    for back in 0..SERIES {
+                        let series = SERIES - 1 - back
+                        let height = segment_h(chart, bar, series)
+                        if height == 0.0 { continue }
+                        let ink = if on_top { tops[series] } else { inks[series] }
+                        v.rect("series $series", ui.Box { h: .Fixed { pt: height }, style: ink })
+                        on_top = false
+                    }
+                    v.rect("mark", ui.Box { h: .Fixed { pt: 2.0 }, style: if here == bar.to_i64() { mark_on } else { mark_off } })
+                }
+                // One handler for the pointer on this column. The columns
+                // touch, so moving along the chart never falls between two.
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Down)) { move ev =>
+                    match ev.kind {
+                        .Move => .Send(Msg.Hover { bar: bar.to_i64() }),
+                        .Leave => .Send(Msg.Hover { bar: -1 }),
+                        .Down { .. } => .Send(Msg.Bar { bar }),
+                        _ => .Pass,
+                    }
+                }
+            }
+        }
+        v.rect("ground", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(theme.border) }) })
+        v.row("axis", ui.Box { h: .Fixed { pt: CHART_AXIS_H }, align: .Center, style: clipped }) { mut v =>
+            if chart.bars > 0 {
+                v.text("from", day_name(chart.first_day), muted)
+                v.space()
+                v.text("to", day_name(chart.first_day + chart.bars.to_i64() * chart.step_days - 1), muted)
+            }
+        }
+    }
+}
+
+/// How tall one repo's part of one bar is, in points. The tallest bar fills
+/// the plot. A part that has anything in it is at least 2 points, so one
+/// match among hundreds can still be seen.
+pub fn segment_h(chart: Chart, bar: u64, series: u64) -> f32 {
+    let count = chart.at(bar, series)
+    if count == 0 || chart.tallest == 0 { return 0.0 }
+    // 2 points for the mark under the bar, 1 for the gap above each part.
+    let room = PLOT_H - 2.0 - SERIES.to_f32()
+    std.num.max(room * count.to_f32() / chart.tallest.to_f32(), 2.0)
+}
+
+/// The right end of the legend line: the bar under the pointer, or what the
+/// chart counts and how tall its tallest bar is.
+pub fn chart_note(state: State) -> str {
+    let chart = state.chart
+    if chart.bars == 0 { return "" }
+    if state.hover >= 0 && state.hover < chart.bars.to_i64() { return chart.readout(state.hover.to_u64()) }
+    let what = if chart.everything { "messages" } else { "matches" }
+    "$what per ${chart.step_name()} · tallest bar ${chart.tallest}"
+}
+
+/// The bar that holds the selected result, or -1.
+pub fn selected_bar(state: State) -> i64 {
+    let .Some(hit) = state.chosen() else { return -1 }
+    if state.chart.bars == 0 { return -1 }
+    state.chart.bar_of(state.corpus.messages[hit.message.to_u64()].local_ms).to_i64()
+}
+
+/// A repo name short enough for the legend.
+fn short(move name: str) -> str {
+    if name.len() <= 22 { return name }
+    "${name[0..name.floor_char_boundary(21)]}…"
 }
 
 /// How many rows Page Up and Page Down move: one screen less one row.
@@ -175,6 +361,7 @@ fn draw_results(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     let row = ui.Style { clip_children: true, radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
     let resting = v.style(row)
     let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
+    let dots: Vec<ui.StyleId> = [v.style(ui.Style { bg: .Some(ink_of(state, series)), radius: 3.5 }) for series in 0..SERIES]
     let at = state.list.shown()
     v.list("results", ui.Box { w: .Fixed { pt: RESULTS_W }, h: .Fill }, at) { mut v =>
         for i in at.first..at.end {
@@ -182,7 +369,11 @@ fn draw_results(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
             let style = if i == state.selected { chosen } else { resting }
             v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(8.0, 5.0), style }) { mut v =>
                 v.on_click(Msg.Pick { row: i })
-                v.text("meta", meta_of(state, i), muted)
+                // The repo's colour from the chart, as a dot before the date.
+                v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("repo", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dots[series_of_row(state, i)] })
+                    v.text("meta", meta_of(state, i), muted)
+                }
                 // No rich text in `View`: three texts in a row, the middle
                 // one coloured. Text wraps when it runs out of room, so the
                 // line gets more room than any snippet needs and the row
@@ -216,7 +407,7 @@ fn draw_preview(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     let .Some(hit) = state.chosen() else {
         v.col("hint", ui.Box { h: .Fill, gap: 6.0, style: pane }) { mut v =>
             v.text("what", hint(state), plain)
-            v.text("keys", "Up and Down choose a result · Return copies the command to resume it · Cmd+R reads the sessions again · Esc clears", muted)
+            v.text("keys", "Up and Down choose a result · Return copies the command to resume it · Cmd+R reads the sessions again · Cmd+D switches light and dark · Esc clears", muted)
         }
         return
     }
@@ -269,6 +460,12 @@ pub fn cut_of(state: State, i: u64) -> Cut {
         word: line[word_at..word_at + size].clone(),
         after: line[word_at + size..line.len()].clone(),
     }
+}
+
+/// Which series of the chart result `i` belongs to.
+pub fn series_of_row(state: State, i: u64) -> u64 {
+    let place = state.corpus.messages[state.hits[i].message.to_u64()].place.to_u64()
+    if place < state.chart.series_of.len() { state.chart.series_of[place].to_u64() } else { REST }
 }
 
 /// "2026-12-30 14:05  demo  me" for result `i`.
@@ -350,7 +547,23 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.ready = true
             state.load_ns = took_ns
             state.notice = ""
+            state.chart = Chart.over(state.corpus)
+            state.hover = -1
             search(mut state)
+        }
+        .Hover { bar } => state.hover = bar,
+        .Bar { bar } => {
+            // The newest result in that bar, when the bar has one.
+            if bar < state.chart.first.len() && state.chart.first[bar] != NO_RESULT {
+                state.notice = ""
+                select(mut state, state.chart.first[bar].to_i64())
+            }
+            cmds.focus(box_id())
+        }
+        .System { dark } => { if !state.pinned { state.dark = dark } }
+        .FlipTheme => {
+            state.dark = !state.dark
+            state.pinned = true
         }
     }
 }
@@ -396,5 +609,6 @@ pub fn search(mut state: State) {
     state.corpus.search(state.words, mut state.hits)
     state.selected = 0
     state.list = list_of(state.hits.len(), state.view_h)
+    state.chart.count(state.corpus, state.hits, state.words.is_empty())
     state.search_ns = std.perf.now_ns() - started
 }

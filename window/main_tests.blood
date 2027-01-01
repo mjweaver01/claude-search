@@ -20,7 +20,7 @@ fn Fake.open(sessions: [str]) -> Fake {
     let state = State.new("/made-up")
     provide { std.sys.Clock.Fixed } { state.corpus = merge([part, history], true) }
     state.corpus.files = 1
-    let fake = Fake { state, scene: ui.Scene.open<Msg>(512, 1100.0, 680.0), shell: ui.FakeShell {} }
+    let fake = Fake { state, scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
     fake.frame()
     fake.send(.Started)
     fake.state.reload = false
@@ -143,8 +143,8 @@ test "Down and Up move the selection past the visible rows and keep the cursor i
     assert fake.state.selected == 20
     assert fake.state.query == "parser"
     assert fake.scene.focused() == box_id()
-    // 12 rows fit in the 590 pt list, so row 20 had to scroll into view.
-    assert fake.state.list.offset() == ui.engine.units(21.0 * ROW_H - 590.0)
+    // 10 rows fit in the 492 pt list, so row 20 had to scroll into view.
+    assert fake.state.list.offset() == ui.engine.units(21.0 * ROW_H - 492.0)
     assert fake.shows(panes().child("results").index(20))
     assert !fake.shows(panes().child("results").index(0))
     for _ in 0..25 { fake.input(key(.Up)) }
@@ -152,8 +152,9 @@ test "Down and Up move the selection past the visible rows and keep the cursor i
     assert fake.state.list.offset() == 0
     for _ in 0..100 { fake.input(key(.Down)) }
     assert fake.state.selected == 40
+    // A page is the rows that fit, less one: 9 in the 492 pt list.
     fake.input(key(.PageUp))
-    assert fake.state.selected == 29
+    assert fake.state.selected == 31
 }
 
 test "the wheel scrolls the results and leaves the selection alone" {
@@ -163,10 +164,10 @@ test "the wheel scrolls the results and leaves the selection alone" {
     assert fake.state.list.offset() == ui.engine.units(120.0)
     assert fake.state.selected == 0
     fake.input(.Wheel { x: 200.0, y: 300.0, dy: 100000.0 })
-    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 590.0)
+    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 492.0)
     // Over the preview the wheel belongs to the preview, not the list.
     fake.input(.Wheel { x: 800.0, y: 300.0, dy: -500.0 })
-    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 590.0)
+    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 492.0)
 }
 
 test "the preview shows the whole selected message" {
@@ -232,9 +233,9 @@ test "Escape clears the box, then closes the window" {
 test "a click picks a row and the cursor goes back to the box" {
     let fake = Fake.open(many(10))
     fake.type_text("parser")
-    // Row 3 starts 54 pt down (padding, box, gap) plus three rows.
-    fake.input(.Down { x: 100.0, y: 54.0 + 3.5 * ROW_H })
-    fake.input(.Up { x: 100.0, y: 54.0 + 3.5 * ROW_H })
+    // Row 3 starts 152 pt down (padding, box, chart, gaps) plus three rows.
+    fake.input(.Down { x: 100.0, y: 152.0 + 3.5 * ROW_H })
+    fake.input(.Up { x: 100.0, y: 152.0 + 3.5 * ROW_H })
     assert fake.state.selected == 3
     fake.frame()
     assert fake.scene.focused() == box_id()
@@ -248,6 +249,6 @@ test "a shorter window keeps the selected row in view" {
     for _ in 0..12 { fake.input(key(.Down)) }
     fake.send(.Resized { height: 300.0 })
     fake.frame()
-    assert fake.state.view_h == 210.0
-    assert fake.state.list.offset() == ui.engine.units(13.0 * ROW_H - 210.0)
+    assert fake.state.view_h == 112.0
+    assert fake.state.list.offset() == ui.engine.units(13.0 * ROW_H - 112.0)
 }

@@ -1,0 +1,210 @@
+namespace claude_search.window
+
+// The chart's numbers, and the chart under a made-up pointer. Every session
+// here is made up. `Fake` is the window without a window, from main_tests.
+
+/// One made-up prompt on a day of 2026, in a made-up repo.
+fn said(id: str, date: str, repo: str, text: str) -> str {
+    "{\"type\":\"user\",\"uuid\":\"$id\",\"timestamp\":\"${date}T12:00:00.000Z\",\"cwd\":\"/tmp/$repo\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}"
+}
+
+/// Six repos over three days. The made-up history prompt in `Fake.open`
+/// adds one more message, in "old", on Dec 28.
+fn week() -> Vec<str> {
+    [
+        said("a1", "2026-12-28", "apple", "parser one"),
+        said("a2", "2026-12-29", "apple", "parser two"),
+        said("a3", "2026-12-30", "apple", "lexer three"),
+        said("a4", "2026-12-30", "apple", "parser four"),
+        said("b1", "2026-12-30", "berry", "parser five"),
+        said("b2", "2026-12-30", "berry", "lexer six"),
+        said("b3", "2026-12-29", "berry", "lexer seven"),
+        said("c1", "2026-12-30", "cherry", "parser eight"),
+        said("c2", "2026-12-30", "cherry", "parser nine"),
+        said("d1", "2026-12-28", "date", "parser ten"),
+        said("d2", "2026-12-28", "date", "lexer eleven"),
+        said("e1", "2026-12-29", "elder", "parser twelve"),
+        said("f1", "2026-12-29", "fig", "parser thirteen"),
+    ]
+}
+
+/// The middle of bar `bar` on a 1100 pt window: 12 pt of padding each side.
+fn bar_x(fake: Fake, bar: u64) -> f32 {
+    12.0 + (bar.to_f32() + 0.5) * 1076.0 / fake.state.chart.bars.to_f32()
+}
+
+/// Halfway down the bars: padding, box, gap, legend line, gap.
+const BAR_Y: f32 = 101.0
+
+test "with an empty box the chart counts every message by day and repo" {
+    let fake = Fake.open(week())
+    let chart = fake.state.chart
+    assert chart.everything
+    assert chart.names == ["apple", "berry", "cherry", "date"]
+    assert chart.step_days == 1 && chart.bars == 3
+    // Dec 28: apple 1, date 2, and the history prompt in "old" is other.
+    assert [chart.at(0, s) for s in 0..SERIES] == [1, 0, 0, 2, 1]
+    // Dec 29: apple 1, berry 1, and elder and fig are other.
+    assert [chart.at(1, s) for s in 0..SERIES] == [1, 1, 0, 0, 2]
+    // Dec 30: apple 2, berry 2, cherry 2.
+    assert [chart.at(2, s) for s in 0..SERIES] == [2, 2, 2, 0, 0]
+    assert chart.totals == [4, 3, 2, 2, 3]
+    assert chart.tallest == 6
+    assert chart_note(fake.state) == "messages per day · tallest bar 6"
+}
+
+test "each key counts the matches again and the bars stay in place" {
+    let fake = Fake.open(week())
+    fake.type_text("lexer")
+    let chart = fake.state.chart
+    assert !chart.everything
+    assert chart.bars == 3
+    assert [chart.total(bar) for bar in 0..3] == [1, 1, 2]
+    assert chart.totals == [1, 2, 0, 1, 0]
+    assert chart.tallest == 2
+    assert chart_note(fake.state) == "matches per day · tallest bar 2"
+    fake.type_text(" six")
+    assert [fake.state.chart.total(bar) for bar in 0..3] == [0, 0, 1]
+    fake.type_text(" zebra")
+    assert fake.state.chart.tallest == 0
+    assert segment_h(fake.state.chart, 2, 1) == 0.0
+}
+
+test "a repo keeps its colour whatever is typed" {
+    let fake = Fake.open(week())
+    fake.type_text("nine")
+    assert fake.state.hits.len() == 1
+    // cherry is the third busiest repo, and still the third colour.
+    assert series_of_row(fake.state, 0) == 2
+    fake.type_text("")
+    fake.input(key(.Escape))
+    fake.type_text("thirteen")
+    assert series_of_row(fake.state, 0) == REST
+}
+
+test "the tallest bar fills the plot and a small part can still be seen" {
+    let fake = Fake.open(week())
+    let chart = fake.state.chart
+    let tall: f32 = 0.0
+    for series in 0..SERIES { tall += segment_h(chart, 2, series) }
+    assert tall == PLOT_H - 2.0 - SERIES.to_f32()
+    let sessions: Vec<str> = [said("x$i", "2026-12-30", "apple", "parser") for i in 0..400]
+    sessions.push(said("y", "2026-12-29", "berry", "parser"))
+    let big = Fake.open(sessions)
+    assert segment_h(big.state.chart, 1, 1) == 2.0
+}
+
+test "a long history gets longer bars, never more than 92" {
+    let sessions: Vec<str> = [
+        said("m1", "2026-05-03", "apple", "parser"),
+        said("m2", "2026-09-15", "apple", "parser"),
+        said("m3", "2026-12-30", "berry", "parser"),
+    ]
+    let fake = Fake.open(sessions)
+    let chart = fake.state.chart
+    // May 3 to Dec 30 is 242 days: 35 bars of a week.
+    assert chart.step_days == 7 && chart.bars == 35
+    assert chart.step_name() == "week"
+    assert chart.span(0) == "May 3 – May 9"
+    assert chart.total(0) == 1 && chart.total(34) == 2
+    assert chart.bar_of(fake.state.corpus.messages[0].local_ms) == 34
+    // 92 days still get a bar each. One more day and a bar is a week.
+    let days = Fake.open([said("n1", "2026-09-30", "apple", "parser"), said("n2", "2026-12-30", "apple", "parser")])
+    assert days.state.chart.step_days == 1 && days.state.chart.bars == 92
+    let weeks = Fake.open([said("n1", "2026-09-29", "apple", "parser"), said("n2", "2026-12-30", "apple", "parser")])
+    assert weeks.state.chart.step_days == 7 && weeks.state.chart.bars == 14
+}
+
+test "dates read as month and day" {
+    assert day_name(0) == "Jan 1"
+    assert day_name(20817) == "Dec 30"
+    assert counted(1, false) == "1 match" && counted(2, false) == "2 matches"
+    assert counted(1, true) == "1 message" && counted(0, true) == "0 messages"
+}
+
+test "the pointer over a bar shows its dates and counts" {
+    let fake = Fake.open(week())
+    fake.type_text("parser")
+    assert fake.state.hover == -1
+    fake.input(.Move { x: bar_x(fake, 1), y: BAR_Y })
+    assert fake.state.hover == 1
+    assert chart_note(fake.state) == "Dec 29 · 3 matches: apple 1, other 2"
+    fake.input(.Move { x: bar_x(fake, 2), y: BAR_Y })
+    assert fake.state.hover == 2
+    assert chart_note(fake.state) == "Dec 30 · 4 matches: apple 1, berry 1, cherry 2"
+    // Off the chart, over the results.
+    fake.input(.Move { x: 200.0, y: 400.0 })
+    assert fake.state.hover == -1
+    assert chart_note(fake.state) == "matches per day · tallest bar 4"
+    // Hovering changes nothing else.
+    assert fake.state.selected == 0 && fake.state.query == "parser"
+}
+
+test "a bar with one repo says so" {
+    let fake = Fake.open(week())
+    fake.type_text("ten")
+    fake.input(.Move { x: bar_x(fake, 0), y: BAR_Y })
+    assert chart_note(fake.state) == "Dec 28 · 1 match in date"
+    fake.input(.Move { x: bar_x(fake, 1), y: BAR_Y })
+    assert chart_note(fake.state) == "Dec 29 · 0 matches"
+}
+
+test "a click on a bar selects the newest result from that time" {
+    let fake = Fake.open(week())
+    fake.type_text("parser")
+    assert fake.state.hits.len() == 10
+    assert selected_bar(fake.state) == 2
+    fake.input(.Down { x: bar_x(fake, 0), y: BAR_Y })
+    fake.input(.Up { x: bar_x(fake, 0), y: BAR_Y })
+    // Four results are from Dec 30 and three from Dec 29.
+    assert fake.state.selected == 7
+    assert meta_of(fake.state, 7).starts_with("2026-12-28")
+    assert selected_bar(fake.state) == 0
+    fake.frame()
+    assert fake.scene.focused() == box_id()
+    fake.type_text("s")
+    assert fake.state.query == "parsers"
+}
+
+test "a click on an empty bar, or with an empty box, selects nothing" {
+    let fake = Fake.open(week())
+    fake.input(.Down { x: bar_x(fake, 1), y: BAR_Y })
+    fake.input(.Up { x: bar_x(fake, 1), y: BAR_Y })
+    assert fake.state.selected == 0 && fake.state.hits.is_empty()
+    fake.type_text("nine")
+    fake.input(.Down { x: bar_x(fake, 0), y: BAR_Y })
+    fake.input(.Up { x: bar_x(fake, 0), y: BAR_Y })
+    assert fake.state.selected == 0
+    assert fake.scene.focused() == box_id()
+}
+
+test "Down moves the mark under the chart with the selection" {
+    let fake = Fake.open(week())
+    fake.type_text("parser")
+    assert selected_bar(fake.state) == 2
+    for _ in 0..4 { fake.input(key(.Down)) }
+    assert selected_bar(fake.state) == 1
+}
+
+test "the Mac's setting picks light or dark until Cmd+D picks by hand" {
+    assert says_dark("..AppleInterfaceStyle..Dark..")
+    assert !says_dark("..AppleInterfaceStyleSwitchesAutomatically..")
+    assert says_dark("..AppleInterfaceStyleSwitchesAutomatically..AppleInterfaceStyle")
+    assert !says_dark("")
+    let fake = Fake.open(week())
+    fake.send(.System { dark: false })
+    assert !fake.state.dark
+    fake.input(.Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.dark && fake.state.pinned
+    fake.send(.System { dark: false })
+    assert fake.state.dark
+    assert ink_of(fake.state, 0) != ink_of(State.new("/made-up"), REST)
+}
+
+test "the chart of no sessions is empty and harmless" {
+    let state = State.new("/made-up")
+    state.chart = Chart.over(state.corpus)
+    search(mut state)
+    assert state.chart.bars == 0 && chart_note(state) == ""
+    assert selected_bar(state) == -1
+}

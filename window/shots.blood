@@ -7,6 +7,9 @@ namespace claude_search.window.shots
 // the screen and put the made-up resume command on the real clipboard, the
 // way the window does on Return.
 
+/// Made-up repos, some listed more than once so they get more messages.
+const REPOS: [str; 11] = ["demo-shop", "demo-shop", "demo-shop", "demo-shop", "demo-blog", "demo-blog", "demo-blog", "demo-cli", "demo-cli", "demo-notes", "demo-lab"]
+
 const WORDS: [str; 8] = ["parser", "window", "search box", "deploy", "JSON", "tests", "footer", "clipboard"]
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
@@ -24,14 +27,30 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         runner.set_quit_policy(.Explicit)
         runner.set_idle_wait_ms(0)
         let state = claude_search.window.State.new("/made-up")
+        if flags.contains("--small") {
+            state.open_w = 760.0
+            state.open_h = 420.0
+        }
+        if flags.contains("--large") {
+            state.open_w = 1680.0
+            state.open_h = 1000.0
+        }
+        state.dark = !flags.contains("--light")
         turn(mut runner, mut state)
         send(mut runner, mut state, .Started)
         state.reload = false
         state.corpus = made_up(400)
+        send(mut runner, mut state, .Resized { height: state.open_h })
         send(mut runner, mut state, .Loaded { took_ns: 17420000 })
         shot(mut runner, mut state, out, "1-open")
         send(mut runner, mut state, .Typed { text: "parser" })
         shot(mut runner, mut state, out, "2-results")
+        send(mut runner, mut state, .Hover { bar: 6 })
+        shot(mut runner, mut state, out, "2b-pointer-on-a-bar")
+        send(mut runner, mut state, .Bar { bar: 6 })
+        send(mut runner, mut state, .Hover { bar: -1 })
+        shot(mut runner, mut state, out, "2c-clicked-that-bar")
+        send(mut runner, mut state, .Typed { text: "parser" })
         send(mut runner, mut state, .Move { by: 3 })
         shot(mut runner, mut state, out, "3-claude-reply-selected")
         send(mut runner, mut state, .Move { by: 30 })
@@ -78,19 +97,20 @@ fn shot(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window
     std.sys.Stdio.eprintln(if saved { "saved $path" } else { "could not save $path" })
 }
 
-/// `count` made-up messages in one made-up session, a minute apart.
+/// `count` made-up messages in one made-up session, spread unevenly over
+/// eleven weeks and six made-up repos so the chart has something to show.
 pub fn made_up(count: u64) -> claude_search.window.Corpus needs { std.sys.Clock } {
     let part = claude_search.window.Part { sessions: ["0000-made-up"] }
     let lines = ""
     for i in 0..count {
         let minute = i % 60
         let hour = (i / 60) % 24
-        let stamp = "2026-12-${pad(1 + i / 1440)}T${pad(hour)}:${pad(minute)}:00.000Z"
+        let stamp = "${date_of((i * i * 7 + i * 13) % 75)}T${pad(hour)}:${pad(minute)}:00.000Z"
         let word = WORDS[i % WORDS.len()]
         if i % 2 == 0 {
-            lines.push("{\"type\":\"user\",\"uuid\":\"u-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/demo-${i % 3}\",\"message\":{\"role\":\"user\",\"content\":\"Made-up request $i: please look at the $word and tell me why the parser stops at line ${i * 7}.\"}}\n")
+            lines.push("{\"type\":\"user\",\"uuid\":\"u-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/${REPOS[(i * i + i / 7) % REPOS.len()]}\",\"message\":{\"role\":\"user\",\"content\":\"Made-up request $i: please look at the $word and tell me why the parser stops at line ${i * 7}.\"}}\n")
         } else {
-            lines.push("{\"type\":\"assistant\",\"uuid\":\"a-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/demo-${i % 3}\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Made-up reply $i about the $word.\\n\\nThe Parser reads one line at a time. It stopped because the line had no closing brace, so I changed it to skip that line and count it.\\n\\n1. Read the line\\n2. Check it is whole\\n3. Parse it\\n\\nA long line follows to show wrapping: the quick brown fox jumps over the lazy dog, again and again, until the pane has to wrap the text onto the next line without cutting a word in two.\"}]}}\n")
+            lines.push("{\"type\":\"assistant\",\"uuid\":\"a-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/${REPOS[(i * i + i / 7) % REPOS.len()]}\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Made-up reply $i about the $word.\\n\\nThe Parser reads one line at a time. It stopped because the line had no closing brace, so I changed it to skip that line and count it.\\n\\n1. Read the line\\n2. Check it is whole\\n3. Parse it\\n\\nA long line follows to show wrapping: the quick brown fox jumps over the lazy dog, again and again, until the pane has to wrap the text onto the next line without cutting a word in two.\"}]}}\n")
         }
     }
     claude_search.window.keep_lines(lines, 0, mut part)
@@ -99,6 +119,13 @@ pub fn made_up(count: u64) -> claude_search.window.Corpus needs { std.sys.Clock 
     let corpus = claude_search.window.merge([part, history], true)
     corpus.files = 1
     corpus
+}
+
+/// Day `day` counted from Oct 18, 2026.
+fn date_of(day: u64) -> str {
+    if day < 14 { return "2026-10-${pad(18 + day)}" }
+    if day < 44 { return "2026-11-${pad(day - 13)}" }
+    "2026-12-${pad(day - 43)}"
 }
 
 fn pad(n: u64) -> str {

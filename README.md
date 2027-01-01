@@ -39,7 +39,7 @@ The program reads `~/.claude/projects` and `~/.claude/history.jsonl` and nothing
 ## Build and test
 
 ```sh
-~/.local/blood/blood test                          # 64 tests on made-up samples: 46 Terminal, 18 window
+~/.local/blood/blood test                          # 77 tests on made-up samples: 46 Terminal, 31 window
 ~/.local/blood/blood check && ~/.local/blood/blood lint
 ~/.local/blood/blood build --release -o ./claude-search
 ./make-app.sh                                      # the window, as Claude Search.app in this folder
@@ -94,8 +94,13 @@ open "Claude Search.app"      # or double-click it in Finder
 | Return | copies `cd … && claude --resume …` and shows "Copied" |
 | Cmd+R | reads the sessions again |
 | Escape | clears the box; closes the window when the box is empty |
+| Cmd+D | switches between light and dark |
 
 The left side lists matches newest first: date, repo, who spoke, and the matching line. The right side shows the whole message. The footer shows matches, sessions searched, and how long the last search took. A prompt that is only in `history.jsonl` says "No session left to resume: nothing copied" on Return.
+
+Between the box and the results is a chart: matches over time, one bar per day or week, each bar split by repo. With an empty box it shows every message. Point at a bar to read its dates and counts. Click a bar to select the newest result from that time. The thin mark under a bar shows where the selected result is. See [The chart](#the-chart).
+
+The window opens light or dark to match the Mac, and checks again on Cmd+R. Cmd+D picks by hand and stays.
 
 The window searches what the Terminal tool searches by default: what I typed, Claude's replies, and old history prompts. It has no `--tools`, no filters, and no live updates. It sees new sessions after Cmd+R.
 
@@ -113,8 +118,9 @@ Everything is in `window/`. Read in this order.
 2. **`main.blood`, `on`**: what each message does to the state.
 3. **`main.blood`, `draw_window` down to `draw_footer`**: what the state looks like on screen.
 4. **`corpus.blood`**: `load` reads the sessions into memory, `Corpus.search` searches them.
-5. **`main_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
-6. **`bench.blood`** and **`shots.blood`**: timing on real sessions, and pictures over made-up ones.
+5. **`chart.blood`**: the numbers behind the chart. Short, and plain Blood with no `ui` in it.
+6. **`main_tests.blood`** and **`chart_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
+7. **`bench.blood`** and **`shots.blood`**: timing on real sessions, and pictures over made-up ones.
 
 ### The Blood ideas it uses
 
@@ -150,6 +156,39 @@ This was forced by the tests, then turned out to be the clearest shape. `ui.Scen
 
 The preview pane is different: `v.scroll` handles its own wheel, because one message is small enough to declare whole.
 
+### The chart
+
+Read `window/chart.blood` for the numbers, then `draw_chart` in `window/main.blood` for the picture. `chart_tests.blood` shows both at work.
+
+**Counting is separate from drawing.** `Chart` is a struct of plain numbers. Two functions fill it:
+
+- `Chart.over(corpus)` runs once after the sessions are read. It picks the four repos with the most messages, gives each a colour, and sets the time axis: the oldest day, and how long a bar is. A bar is a day until there would be more than 92 bars, then a week, and so on.
+- `chart.count(corpus, hits, everything)` runs on each key, inside `search`. It is one loop over the results that adds 1 to `counts[bar * SERIES + series]`.
+
+Because the axis and colours are set once, typing never moves a bar sideways or repaints a repo. Only heights change. `draw` cannot count anything: it borrows the state without `mut`.
+
+**The bars are boxes, not a canvas.** Each bar is a `v.col_ix(bar, ...)` holding, top to bottom:
+
+```blood
+v.spacer("room", .Fill, .Fill)                     // takes the room left over
+v.rect("series $series", ui.Box { h: .Fixed { pt: height }, style: ink })   // one for each repo in the bar
+v.rect("mark", ...)                                // lit under the selected result's bar
+```
+
+The columns sit in a `v.row`, and each has `w: .Fill` by default, so they share the width equally. The layout does the arithmetic. The only number `draw_chart` works out is each box's height, in `segment_h`: the tallest bar fills the plot, and a part with anything in it is at least 2 points.
+
+**Styles are made once, above the loop.** `v.style(ui.Style { bg: ... })` returns a small `StyleId`. The loop picks from `inks` and `tops` (the same colours with a rounded top) and makes no new styles.
+
+**The pointer is a message like any other.** After each column comes one `v.on_input_masked` closure with a mask of `.Move`, `.Leave` and `.Down`. It turns them into `Msg.Hover { bar }`, `Msg.Hover { bar: -1 }` and `Msg.Bar { bar }`. The closure captures `bar` from the loop, which is how a column knows its own number. `on` stores `state.hover`, and the next `draw` lights that column and writes `chart.readout(bar)` at the right of the legend line. The columns touch, so the pointer never falls between two.
+
+**A click reuses what the list already does.** `count` remembers `first[bar]`, the newest result in each bar. `Msg.Bar` calls `select` with it, the same function Down and a click on a row use, so scrolling the row into view comes free.
+
+**Colours.** `INK_LIGHT` and `INK_DARK` are the same four hues, stepped for each background, in an order checked for colour-blind readers, plus gray for "other". A colour is never the only way to tell: the legend names each repo with its count, and the readout names them again. Each result row carries its repo's colour as a dot.
+
+**Light and dark.** `ui` has no call for the Mac's setting. `system_dark` reads the Mac's own preferences file and looks for the key `AppleInterfaceStyle`, which is there only in dark mode. It needs `std.sys.Fs`, so it runs in the main loop beside `load` and comes back as `Msg.System { dark }`. `shell` passes the mode to the window's title bar and `theme_of` to everything drawn.
+
+There is no animation. Bars change height in the same frame as the results, which keeps a key to one frame of work.
+
 ### Text in memory
 
 The Terminal tool maps every file and scans 140 MB on each run. That is right for one search and wrong for one search per key. At start, and on Cmd+R, `load` reads the files in parallel with `std.tasks.par_map_dynamic`, keeps only the text that can match, and closes every file. On my sessions that is under 1 MB of text out of about 140 MB on disk.
@@ -165,6 +204,7 @@ A test in `corpus_tests.blood` runs twelve queries through both this and the Ter
 ```sh
 ~/.local/blood/blood run claude_search.window.bench.main          # timings on real sessions, numbers only
 ~/.local/blood/blood run claude_search.window.shots.main -- OUT   # PNGs of each step, made-up sessions
+#   add --light, and --small or --large, for the other mode and sizes
 ```
 
 ### Timings
@@ -173,14 +213,16 @@ Measured on 25 session files, about 140 MB, 2,600 messages kept. "×10" lists ev
 
 | | ×1 | ×10 |
 |---|---|---|
-| Read the sessions at start | 10–17 ms | 54–57 ms |
+| Read the sessions at start | 9–17 ms | 54–58 ms |
 | One search, slowest of 12 queries | 0.39 ms | 2.37 ms |
-| Key to drawn frame, median | 1.4–2.0 ms | 2.6 ms |
-| Key to drawn frame, slowest of 27 | 6.8 ms and 8.7 ms in two runs | 5.6 ms |
-| Down held for 300 rows, slowest | 4.7 ms | |
+| Key to drawn frame, median | 1.3–1.4 ms | 2.6 ms |
+| Key to drawn frame, slowest of 27 | 7.0 ms and 7.5 ms in two runs | 5.1 ms |
+| Down held for 300 rows, slowest | 4.4 ms | 3.1 ms |
+| Pointer over 200 bars of the chart, slowest | 0.7 ms | 0.5 ms |
+| 60 clicks on bars, slowest | 7.7 ms and 2.5 ms in two runs | 3.8 ms |
 | Preview of my longest message (17 KB), first frame | 3.9 ms | |
 
-Misses: one frame of 27 was 8.7 ms in one run, the first key after start. A made-up message of 370 KB took 21.9 ms to show first and 12.4 ms after. Frames were drawn by the real renderer into memory, not to the screen.
+These are with the chart, which on my sessions is 34 bars of a week. Misses: before the chart, one frame of 27 was 8.7 ms in one run, the first key after start; with the chart no run went over. A made-up message of 370 KB took 21.9 ms to show first and 12.4 ms after. Frames were drawn by the real renderer into memory, not to the screen.
 
 ## Limits
 
@@ -189,3 +231,5 @@ Misses: one frame of 27 was 8.7 ms in one run, the first key after start. A made
 - The window holds about 200 MB after start on my sessions, with a peak near 400 MB while reading. Most of it is freed read buffers the allocator has not given back. The text kept is under 1 MB.
 - The window needs Cmd+R to see new sessions, and it does not keep tool output, so it has nothing like `--tools`.
 - `make-app.sh` signs nothing beyond what the linker does. The app runs on this Mac. It is not made to be sent to another one.
+- To match light or dark, the window reads one more file: `~/Library/Preferences/.GlobalPreferences.plist`. It only looks for one key in it. If macOS stops keeping the key there, the window opens light and Cmd+D still works.
+- The chart counts messages, not sessions, and a bar's dates are on my clock. The four coloured repos are the busiest overall, so a search that only matches small repos is all gray.

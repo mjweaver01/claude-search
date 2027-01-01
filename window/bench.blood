@@ -49,6 +49,14 @@ fn frames(home: str, times: u64)
     let wheel = Spread {}
     for _ in 0..200 { wheel.add(step(mut runner, mut state, .Wheel { dy: 37.0 })) }
     say("  files x$times, 200 wheel steps: ${wheel.show()}")
+    // The pointer along the chart and back, with results showing.
+    let hover = Spread {}
+    let bars = state.chart.bars.to_i64()
+    for i in 0i64..200 { hover.add(step(mut runner, mut state, .Hover { bar: if bars == 0 { -1 } else { i % bars } })) }
+    say("  files x$times, chart of ${state.chart.bars} bars of ${state.chart.step_days} days, pointer over 200 bars: ${hover.show()}")
+    let clicks = Spread {}
+    for i in 0i64..60 { clicks.add(step(mut runner, mut state, .Bar { bar: (i * 7 % std.num.max(bars, 1)).to_u64() })) }
+    say("  files x$times, 60 clicks on bars: ${clicks.show()}")
     // The longest message there is, in the preview pane.
     let longest: u64 = 0
     for p in 0..state.corpus.pieces.len() {
@@ -59,7 +67,7 @@ fn frames(home: str, times: u64)
     state.hits = [claude_search.window.Match { message: piece.message, piece: longest.to_u32(), at: 0 }]
     state.words = ["e"]
     state.selected = 0
-    state.list = claude_search.window.list_of(1, 590.0)
+    state.list = claude_search.window.list_of(1, 492.0)
     let first = step(mut runner, mut state, .Wheel { dy: 0.0 })
     let again = step(mut runner, mut state, .Resized { height: 679.0 })
     say("  files x$times, previewing the longest message (${piece.to - piece.from} bytes): first frame ${claude_search.window.millis(first)} ms, next ${claude_search.window.millis(again)} ms")

@@ -1,0 +1,199 @@
+namespace claude_search.window
+
+// The numbers behind the chart strip: matches over time, one bar per day,
+// week or longer, each bar split by repo. Only counting happens here. The
+// drawing is `draw_chart` in main.blood.
+
+/// The four repos with the most messages get a colour each. Every other repo
+/// is counted together as "other", which is series 4.
+pub const SERIES: u64 = 5
+pub const REST: u64 = 4
+
+/// The chart never has more bars than this: bars get longer in time instead.
+const MAX_BARS: i64 = 92
+const DAY_MS: i64 = 86400000
+
+/// How many days one bar may cover, shortest first.
+const STEPS: [i64; 6] = [1, 7, 14, 30, 91, 365]
+
+pub struct Chart {
+    /// The coloured repos, busiest first: at most four names.
+    names: Vec<str> = [],
+    /// Which series each entry of `Corpus.places` belongs to.
+    series_of: Vec<u8> = [],
+    /// The day of the oldest message, counted from 1970 on my clock.
+    first_day: i64 = 0,
+    /// How many days one bar covers.
+    step_days: i64 = 1,
+    bars: u64 = 0,
+    /// `SERIES` numbers for each bar, side by side.
+    counts: Vec<u32> = [],
+    /// For each bar, the newest result in it: an index into the results, or
+    /// `NO_RESULT` when the bar is empty or shows all messages.
+    first: Vec<u64> = [],
+    /// One total for each series, and the size of the tallest bar.
+    totals: Vec<u32> = [],
+    tallest: u32 = 0,
+    /// True when the box is empty and the bars count every message.
+    everything: bool = true,
+}
+
+pub const NO_RESULT: u64 = 18446744073709551615
+
+/// A repo and how many messages it has.
+struct Tally { name: str, count: u64 }
+
+/// Sets up the time axis and the colours for a corpus. This runs once after
+/// the sessions are read, not on each key, so a repo keeps its colour and a
+/// bar keeps its place whatever is typed.
+pub fn Chart.over(corpus: Corpus) -> Chart {
+    let chart = Chart {}
+    if corpus.messages.is_empty() { return chart }
+    let repos: Vec<str> = [claude_search.repo_name(place) for place in corpus.places]
+    let tallies: Vec<Tally> = []
+    let known: Map<str, u64> = Map.new()
+    let tally_of: Vec<u64> = []
+    for repo in repos {
+        let at = known.get_view(repo) ?? tallies.len()
+        if at == tallies.len() {
+            known.insert(repo.clone(), at)
+            tallies.push(Tally { name: repo.clone(), count: 0 })
+        }
+        tally_of.push(at)
+    }
+    for message in corpus.messages { tallies[tally_of[message.place.to_u64()]].count += 1 }
+    let order: Vec<u64> = [i for i in 0..tallies.len()]
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        let by_count = tallies[b].count.cmp(tallies[a].count)
+        if by_count is .Equal { tallies[a].name.cmp(tallies[b].name) } else { by_count }
+    }
+    let series: Vec<u8> = [REST.to_u8() for _ in 0..tallies.len()]
+    for rank in 0..std.num.min(order.len(), REST) {
+        series[order[rank]] = rank.to_u8()
+        chart.names.push(tallies[order[rank]].name.clone())
+    }
+    chart.series_of = [series[at] for at in tally_of]
+
+    // Messages are newest first: the last one is the oldest.
+    chart.first_day = day_of(corpus.messages[corpus.messages.len() - 1].local_ms)
+    let days = day_of(corpus.messages[0].local_ms) - chart.first_day + 1
+    for step in STEPS {
+        chart.step_days = step
+        if (days + step - 1) / step <= MAX_BARS { break }
+    }
+    chart.bars = std.num.min((days + chart.step_days - 1) / chart.step_days, MAX_BARS).to_u64()
+    chart.count(corpus, [], true)
+    chart
+}
+
+/// Counts again: every message when `everything`, else the results in `hits`.
+/// This runs on each key. It is one pass and adds numbers only.
+pub fn Chart.count(mut chart: Chart, corpus: Corpus, hits: [Match], everything: bool) {
+    chart.everything = everything
+    chart.counts = [0 for _ in 0..chart.bars * SERIES]
+    chart.first = [NO_RESULT for _ in 0..chart.bars]
+    chart.totals = [0 for _ in 0..SERIES]
+    chart.tallest = 0
+    if chart.bars == 0 { return }
+    if everything {
+        for message in corpus.messages { chart.add(message) }
+    } else {
+        for i in 0..hits.len() {
+            let bar = chart.add(corpus.messages[hits[i].message.to_u64()])
+            // Results are newest first, so the first one seen is the newest.
+            if chart.first[bar] == NO_RESULT { chart.first[bar] = i }
+        }
+    }
+    for bar in 0..chart.bars { chart.tallest = std.num.max(chart.tallest, chart.total(bar)) }
+}
+
+fn Chart.add(mut chart: Chart, message: Message) -> u64 {
+    let bar = chart.bar_of(message.local_ms)
+    let series = chart.series_of[message.place.to_u64()].to_u64()
+    chart.counts[bar * SERIES + series] += 1
+    chart.totals[series] += 1
+    bar
+}
+
+/// Which bar a time on my clock falls in.
+pub fn Chart.bar_of(chart: Chart, local_ms: i64) -> u64 {
+    let bar = (day_of(local_ms) - chart.first_day) / chart.step_days
+    std.num.clamp(bar, 0, chart.bars.to_i64() - 1).to_u64()
+}
+
+pub fn Chart.at(chart: Chart, bar: u64, series: u64) -> u32 {
+    chart.counts[bar * SERIES + series]
+}
+
+pub fn Chart.total(chart: Chart, bar: u64) -> u32 {
+    let sum: u32 = 0
+    for series in 0..SERIES { sum += chart.at(bar, series) }
+    sum
+}
+
+/// The name of a series: a repo, or "other".
+pub fn Chart.name(chart: Chart, series: u64) -> str {
+    if series < chart.names.len() { chart.names[series].clone() } else { "other" }
+}
+
+/// "day", "week", "2 weeks", "month", "quarter" or "year".
+pub fn Chart.step_name(chart: Chart) -> str {
+    match chart.step_days {
+        1 => "day",
+        7 => "week",
+        14 => "2 weeks",
+        30 => "month",
+        91 => "quarter",
+        _ => "year",
+    }
+}
+
+/// "Dec 14" for a bar of one day, "Dec 14 – Dec 20" for a longer one.
+pub fn Chart.span(chart: Chart, bar: u64) -> str {
+    let from = chart.first_day + bar.to_i64() * chart.step_days
+    if chart.step_days == 1 { return day_name(from) }
+    "${day_name(from)} – ${day_name(from + chart.step_days - 1)}"
+}
+
+/// What the strip says about one bar: its dates, its size, and the repos in
+/// it, biggest colour first.
+pub fn Chart.readout(chart: Chart, bar: u64) -> str {
+    let total = chart.total(bar)
+    let out = "${chart.span(bar)} · ${counted(total.to_u64(), chart.everything)}"
+    let sep = ": "
+    for series in 0..SERIES {
+        let count = chart.at(bar, series)
+        if count == 0 || count == total { continue }
+        out.push("$sep${chart.name(series)} $count")
+        sep = ", "
+    }
+    if total > 0 && sep == ": " {
+        for series in 0..SERIES {
+            if chart.at(bar, series) == total { out.push(" in ${chart.name(series)}") }
+        }
+    }
+    out
+}
+
+/// "1 match", "12 matches", "1 message", "12 messages".
+pub fn counted(count: u64, everything: bool) -> str {
+    let noun = if everything { "message" } else { "match" }
+    if count == 1 { "1 $noun" } else if everything { "$count messages" } else { "$count matches" }
+}
+
+fn day_of(local_ms: i64) -> i64 {
+    // Rounds down for times before 1970 too.
+    if local_ms >= 0 { local_ms / DAY_MS } else { (local_ms - DAY_MS + 1) / DAY_MS }
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// "Dec 14" for a day counted from 1970.
+pub fn day_name(day: i64) -> str {
+    let iso = ""
+    std.time.push_civil(mut iso, std.time.utc(std.time.Timestamp { ns: day * DAY_MS * 1000000 }), "%F")
+    // `iso` is "2026-12-14".
+    let month = (iso[5..7].parse_u64() ?? 1) - 1
+    let date = iso[8..10].parse_u64() ?? 1
+    "${MONTHS[month]} $date"
+}
