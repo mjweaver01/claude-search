@@ -5,13 +5,91 @@ namespace claude_search.window.bench
 
 const QUERIES: [str; 12] = ["e", "th", "the", "error", "blood", "function", "parser json", "claude search window", "a b c", "zzzzqqqq", "fix the test", "commit"]
 
+/// What gets typed, one key at a time, to time a frame per key.
+const TYPED: str = "claude search window parser"
+
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
         let home = claude_search.claude_home()
         measure(home, 1, true)
+        frames(home, 1)
         measure(home, 10, false)
+        frames(home, 10)
         0
     }
+}
+
+/// From a key to the frame that shows its results. No screen is needed: the
+/// real renderer and fonts draw each frame into memory, and nothing is saved.
+fn frames(home: str, times: u64)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio }
+{
+    let runner = ui.app.Runner.open_headless<claude_search.window.Win, claude_search.window.Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.Explicit)
+    runner.set_idle_wait_ms(0)
+    let state = claude_search.window.State.new(home.clone())
+    let _ = step(mut runner, mut state, .Started)
+    state.reload = false
+    state.corpus = claude_search.window.load(home, times)
+    let _ = step(mut runner, mut state, .Loaded { took_ns: 0 })
+    let typing = Spread {}
+    let search_only = Spread {}
+    // TYPED is plain ASCII, so every byte is a key.
+    for end in 1..=TYPED.len() {
+        typing.add(step(mut runner, mut state, .Typed { text: TYPED[0..end].clone() }))
+        search_only.add(state.search_ns)
+    }
+    say("  files x$times, typing ${TYPED.len()} keys, key to drawn frame: ${typing.show()}")
+    say("  files x$times, the search inside those frames: ${search_only.show()}")
+    let _ = step(mut runner, mut state, .Typed { text: "e" })
+    let down = Spread {}
+    for _ in 0..300 { down.add(step(mut runner, mut state, .Move { by: 1 })) }
+    say("  files x$times, holding Down for 300 rows of ${state.hits.len()}: ${down.show()}")
+    let wheel = Spread {}
+    for _ in 0..200 { wheel.add(step(mut runner, mut state, .Wheel { dy: 37.0 })) }
+    say("  files x$times, 200 wheel steps: ${wheel.show()}")
+    // The longest message there is, in the preview pane.
+    let longest: u64 = 0
+    for p in 0..state.corpus.pieces.len() {
+        let size = state.corpus.pieces[p].to - state.corpus.pieces[p].from
+        if size > state.corpus.pieces[longest].to - state.corpus.pieces[longest].from { longest = p }
+    }
+    let piece = state.corpus.pieces[longest]
+    state.hits = [claude_search.window.Match { message: piece.message, piece: longest.to_u32(), at: 0 }]
+    state.words = ["e"]
+    state.selected = 0
+    state.list = claude_search.window.list_of(1, 590.0)
+    let first = step(mut runner, mut state, .Wheel { dy: 0.0 })
+    let again = step(mut runner, mut state, .Resized { height: 679.0 })
+    say("  files x$times, previewing the longest message (${piece.to - piece.from} bytes): first frame ${claude_search.window.millis(first)} ms, next ${claude_search.window.millis(again)} ms")
+    let resize = Spread {}
+    for i in 0..60 { resize.add(step(mut runner, mut state, .Resized { height: 680.0 - (i * 5).to_f32() })) }
+    say("  files x$times, 60 heights: ${resize.show()}")
+}
+
+/// Hands one message to `on`, draws, and says how long both took.
+fn step(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State, move msg: claude_search.window.Msg) -> u64
+    needs { ui.WindowHost }
+{
+    let started = std.perf.now_ns()
+    let _ = runner.send(mut state, .Main, move msg, claude_search.window.on)
+    for _ in 0..2 {
+        let _ = runner.next(mut state, claude_search.window.shell, claude_search.window.draw, claude_search.window.on)
+    }
+    std.perf.now_ns() - started
+}
+
+/// The middle, the slow end and the slowest of a set of times.
+struct Spread { all: Vec<u64> = [] }
+
+fn Spread.add(mut spread: Spread, ns: u64) { spread.all.push(ns) }
+
+fn Spread.show(mut spread: Spread) -> str {
+    spread.all.sort()
+    let n = spread.all.len()
+    let over = spread.all.filter { ns => ns > 8000000 }.len()
+    "median ${claude_search.window.millis(spread.all[n / 2])} ms, 95% under ${claude_search.window.millis(spread.all[n * 95 / 100])} ms, slowest ${claude_search.window.millis(spread.all[n - 1])} ms, $over of $n over 8 ms"
 }
 
 fn measure(home: str, times: u64, check: bool)

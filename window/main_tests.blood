@@ -6,6 +6,7 @@ namespace claude_search.window
 const MINE: str = r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-30T10:00:00.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"please add a Parser"}}"#
 const REPLY: str = r#"{"type":"assistant","uuid":"a-1","timestamp":"2026-12-30T10:00:05.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"text","text":"The parser is done."}]}}"#
 
+const TWO_BLOCKS: str = r#"{"type":"assistant","uuid":"a-9","timestamp":"2026-12-30T10:00:09.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"text","text":"It reads JSON."},{"type":"text","text":"And YAML too.\nOn two lines."}]}}"#
 const HISTORY: str = r#"{"display":"write a parser in zig","timestamp":1798500000000,"project":"/tmp/old","sessionId":"gone"}"#
 
 /// A window over made-up sessions, drawn once, with the cursor in the box.
@@ -19,7 +20,7 @@ fn Fake.open(sessions: [str]) -> Fake {
     let state = State.new("/made-up")
     provide { std.sys.Clock.Fixed } { state.corpus = merge([part, history], true) }
     state.corpus.files = 1
-    let fake = Fake { state, scene: ui.Scene.open<Msg>(512, 980.0, 640.0), shell: ui.FakeShell {} }
+    let fake = Fake { state, scene: ui.Scene.open<Msg>(512, 1100.0, 680.0), shell: ui.FakeShell {} }
     fake.frame()
     fake.send(.Started)
     fake.state.reload = false
@@ -60,11 +61,11 @@ fn Fake.shows(fake: Fake, id: ui.Id) -> bool {
     fake.scene.slab.v.decl.find(id) is .Some(_)
 }
 
-fn results() -> ui.Id { ui.key("root").child("results") }
+fn results() -> ui.Id { ui.key("root").child("panes").child("results") }
 
 test "the window opens with the cursor in the box and the sessions read" {
     let fake = Fake.open([MINE, REPLY])
-    assert fake.scene.focused() == ui.key("root").child("q")
+    assert fake.scene.focused() == box_id()
     assert fake.state.ready
     assert fake.state.corpus.messages.len() == 3
     assert footer(fake.state) == "1 session searched · read in 1.50 ms · type to search"
@@ -84,7 +85,7 @@ test "each key updates the results, newest first" {
     assert !fake.shows(results().index(3))
     fake.type_text(" done")
     assert fake.state.hits.len() == 1
-    assert footer(fake.state).starts_with("1 matches · 1 session searched · last search ")
+    assert footer(fake.state).starts_with("1 match · 1 session searched · last search ")
 }
 
 test "a row shows the match in three pieces" {
@@ -117,4 +118,136 @@ test "milliseconds are shown with two decimals" {
     assert millis(1234567) == "1.23"
     assert millis(50000) == "0.05"
     assert millis(8000000) == "8.00"
+}
+
+/// `count` made-up prompts in session s-1, a minute apart, all about a parser.
+fn many(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        let minute = if i < 10 { "0$i" } else { "$i" }
+        out.push("{\"type\":\"user\",\"uuid\":\"m-$i\",\"timestamp\":\"2026-12-30T12:$minute:00.000Z\",\"cwd\":\"/tmp/demo\",\"message\":{\"role\":\"user\",\"content\":\"prompt $i about the parser\"}}")
+    }
+    out
+}
+
+fn key(key: ui.KeyIn) -> ui.Input { .Key { key } }
+
+fn panes() -> ui.Id { ui.key("root").child("panes") }
+
+test "Down and Up move the selection past the visible rows and keep the cursor in the box" {
+    let fake = Fake.open(many(40))
+    fake.type_text("parser")
+    assert fake.state.hits.len() == 41
+    assert fake.state.selected == 0
+    for _ in 0..20 { fake.input(key(.Down)) }
+    assert fake.state.selected == 20
+    assert fake.state.query == "parser"
+    assert fake.scene.focused() == box_id()
+    // 12 rows fit in the 590 pt list, so row 20 had to scroll into view.
+    assert fake.state.list.offset() == ui.engine.units(21.0 * ROW_H - 590.0)
+    assert fake.shows(panes().child("results").index(20))
+    assert !fake.shows(panes().child("results").index(0))
+    for _ in 0..25 { fake.input(key(.Up)) }
+    assert fake.state.selected == 0
+    assert fake.state.list.offset() == 0
+    for _ in 0..100 { fake.input(key(.Down)) }
+    assert fake.state.selected == 40
+    fake.input(key(.PageUp))
+    assert fake.state.selected == 29
+}
+
+test "the wheel scrolls the results and leaves the selection alone" {
+    let fake = Fake.open(many(40))
+    fake.type_text("parser")
+    fake.input(.Wheel { x: 200.0, y: 300.0, dy: 120.0 })
+    assert fake.state.list.offset() == ui.engine.units(120.0)
+    assert fake.state.selected == 0
+    fake.input(.Wheel { x: 200.0, y: 300.0, dy: 100000.0 })
+    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 590.0)
+    // Over the preview the wheel belongs to the preview, not the list.
+    fake.input(.Wheel { x: 800.0, y: 300.0, dy: -500.0 })
+    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 590.0)
+}
+
+test "the preview shows the whole selected message" {
+    let fake = Fake.open([MINE, TWO_BLOCKS])
+    fake.type_text("yaml")
+    let message = fake.state.hits[0].message
+    let pane = panes().child("message $message")
+    assert fake.shows(pane.child("piece 0")) && fake.shows(pane.child("piece 1"))
+    assert !fake.shows(pane.child("piece 2"))
+    fake.type_text("zzz")
+    assert !fake.shows(pane) && fake.shows(panes().child("hint"))
+}
+
+test "Return leaves the resume command for the clipboard and shows Copied" {
+    let fake = Fake.open(many(3))
+    fake.type_text("parser")
+    fake.input(key(.Down))
+    fake.input(key(.Enter))
+    assert fake.state.copy == "cd /tmp/demo && claude --resume s-1"
+    assert fake.state.notice == ""
+    // The main loop does the copying; here the test plays its part.
+    fake.state.copy = ""
+    fake.send(.Copied { ok: true })
+    assert fake.state.notice == "Copied"
+    fake.type_text("x")
+    assert fake.state.notice == ""
+}
+
+test "a history prompt with no session left says so and copies nothing" {
+    let fake = Fake.open([MINE])
+    fake.type_text("zig")
+    assert fake.state.hits.len() == 1
+    assert meta_of(fake.state, 0).ends_with("me (history)")
+    fake.input(key(.Enter))
+    assert fake.state.copy == ""
+    assert fake.state.notice == "No session left to resume: nothing copied"
+    let .Some(hit) = fake.state.chosen() else { return }
+    assert resume_of(fake.state, hit).starts_with("no session left")
+}
+
+test "Return with no results copies nothing" {
+    let fake = Fake.open([MINE])
+    fake.type_text("zebra")
+    fake.input(key(.Enter))
+    fake.input(key(.Down))
+    assert fake.state.copy == "" && fake.state.notice == "" && fake.state.selected == 0
+}
+
+test "Escape clears the box, then closes the window" {
+    let fake = Fake.open([MINE])
+    fake.type_text("parser")
+    fake.input(key(.Escape))
+    assert fake.state.query == "" && fake.state.hits.is_empty()
+    fake.type_text("z")
+    assert fake.state.query == "z"
+    fake.input(key(.Escape))
+    assert fake.state.query == ""
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut fake.state, .Escape, mut cmds)
+    assert cmds.pop() is .Some(.Quit)
+}
+
+test "a click picks a row and the cursor goes back to the box" {
+    let fake = Fake.open(many(10))
+    fake.type_text("parser")
+    // Row 3 starts 54 pt down (padding, box, gap) plus three rows.
+    fake.input(.Down { x: 100.0, y: 54.0 + 3.5 * ROW_H })
+    fake.input(.Up { x: 100.0, y: 54.0 + 3.5 * ROW_H })
+    assert fake.state.selected == 3
+    fake.frame()
+    assert fake.scene.focused() == box_id()
+    fake.type_text("s")
+    assert fake.state.query == "parsers"
+}
+
+test "a shorter window keeps the selected row in view" {
+    let fake = Fake.open(many(40))
+    fake.type_text("parser")
+    for _ in 0..12 { fake.input(key(.Down)) }
+    fake.send(.Resized { height: 300.0 })
+    fake.frame()
+    assert fake.state.view_h == 210.0
+    assert fake.state.list.offset() == ui.engine.units(13.0 * ROW_H - 210.0)
 }

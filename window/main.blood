@@ -11,8 +11,20 @@ namespace claude_search.window
 /// The height of one result row, in points.
 pub const ROW_H: f32 = 46.0
 
-/// Everything in the window that is not the list: padding, box, footer.
-const CHROME_H: f32 = 100.0
+/// The window's size when it opens, and the width of the results on the left.
+const WINDOW_W: f32 = 1100.0
+const WINDOW_H: f32 = 680.0
+const RESULTS_W: f32 = 460.0
+
+/// Everything above and below the list: 12 padding, the 34 box, two gaps of
+/// 8, the 16 footer, 12 padding. The list's height is the window's less this:
+/// `LIST_H` when the window opens.
+const CHROME_H: f32 = 90.0
+const FOOTER_H: f32 = 16.0
+const LIST_H: f32 = 590.0
+
+/// Wider than any one-line snippet, so the pieces of a row's line never wrap.
+const LINE_W: f32 = 4000.0
 
 @derive(Copy, Eq, Show)
 pub enum Win { Main }
@@ -27,6 +39,16 @@ pub enum Msg {
     Wheel { dy: f32 },
     /// The window has a new height.
     Resized { height: f32 },
+    /// Up, Down, Page Up or Page Down: move the selection by this many rows.
+    Move { by: i64 },
+    /// A click on a row.
+    Pick { row: u64 },
+    /// Return: copy the command that resumes the selected session.
+    Copy,
+    /// The main loop tried to put the command on the clipboard.
+    Copied { ok: bool },
+    /// Escape: clear the box, or close the window when the box is empty.
+    Escape,
     /// Cmd+R: read the sessions again.
     Reload,
     /// The main loop finished reading the sessions.
@@ -42,15 +64,26 @@ pub struct State {
     query: str = "",
     words: Vec<str> = [],
     hits: Vec<Match> = [],
+    /// Which result is selected: an index into `hits`.
+    selected: u64 = 0,
     list: ui.VList,
-    view_h: f32 = 540.0,
+    view_h: f32 = LIST_H,
     search_ns: u64 = 0,
-    /// Work for the main loop, which is the only place that touches files.
+    /// A short message for the footer, such as "Copied".
+    notice: str = "",
+    /// Work for the main loop, the only place that touches files and the
+    /// clipboard: read the sessions again, and copy this text if not empty.
     reload: bool = false,
+    copy: str = "",
 }
 
 pub fn State.new(move claude_dir: str) -> State {
-    State { claude_dir, list: list_of(0, 540.0) }
+    State { claude_dir, list: list_of(0, LIST_H) }
+}
+
+/// The selected result, when there is one.
+pub fn State.chosen(state: State) -> Option<Match> {
+    if state.selected < state.hits.len() { .Some(state.hits[state.selected]) } else { .None }
 }
 
 /// A list of `count` rows of the same height. `ui.VList` wants heights in
@@ -78,18 +111,29 @@ pub fn main() -> u8 {
                 state.corpus = load(state.claude_dir, 1)
                 let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
             }
+            copy_out(mut runner, mut state)
             open = runner.next(mut state, shell, draw, on)
         }
         0
     }
 }
 
-fn shell(_state: State, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window(.Main, "Claude Search", 980.0, 640.0)
+/// Puts `state.copy` on the clipboard and tells `on` how it went. `ui.Cmds`
+/// has no copy command, so this borrows the window between turns.
+pub fn copy_out(mut runner: ui.app.Runner<Win, Msg>, mut state: State) needs { ui.WindowHost } {
+    if state.copy.is_empty() { return }
+    let text = std.mem.take(mut state.copy)
+    let ok = false
+    let _ = runner.with_window(.Main) { mut window => ok = window.clipboard_write(text) }
+    let _ = runner.send(mut state, .Main, .Copied { ok }, on)
+}
+
+pub fn shell(_state: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window(.Main, "Claude Search", WINDOW_W, WINDOW_H)
     sh.on_change { info => Msg.Resized { height: info.h } }
 }
 
-fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
+pub fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
     draw_window(state, mut v)
 }
 
@@ -98,13 +142,28 @@ fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
 pub fn draw_window(state: State, mut v: ui.View<Msg>) {
     let theme = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
-    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
         v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
-        draw_results(state, theme, mut v)
-        v.text("footer", footer(state), muted)
+        // `on_key` right after the field wins over the field's own keys, so
+        // Up and Down move the selection and the cursor stays in the box.
+        v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+        v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+        v.on_key(.PageUp, ui.Mods {}, Msg.Move { by: 0 - page_rows(state) })
+        v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page_rows(state) })
+        v.on_key(.Enter, ui.Mods {}, Msg.Copy)
+        v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+        v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            draw_results(state, theme, mut v)
+            draw_preview(state, theme, mut v)
+        }
+        draw_footer(state, theme, mut v)
     }
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
+}
+
+/// How many rows Page Up and Page Down move: one screen less one row.
+fn page_rows(state: State) -> i64 {
+    std.num.max((state.view_h / ROW_H).to_i64() - 1, 1)
 }
 
 /// The long list. `state.list.shown()` says which rows are on screen, and
@@ -113,14 +172,22 @@ fn draw_results(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let strong = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
-    let clipped = v.style(ui.Style { clip_children: true })
+    let row = ui.Style { clip_children: true, radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
+    let resting = v.style(row)
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
     let at = state.list.shown()
-    v.list("results", ui.Box { h: .Fill }, at) { mut v =>
+    v.list("results", ui.Box { w: .Fixed { pt: RESULTS_W }, h: .Fill }, at) { mut v =>
         for i in at.first..at.end {
             let cut = cut_of(state, i)
-            v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(6.0, 5.0), style: clipped }) { mut v =>
+            let style = if i == state.selected { chosen } else { resting }
+            v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(8.0, 5.0), style }) { mut v =>
+                v.on_click(Msg.Pick { row: i })
                 v.text("meta", meta_of(state, i), muted)
-                v.row("line", ui.Box { h: .Hug }) { mut v =>
+                // No rich text in `View`: three texts in a row, the middle
+                // one coloured. Text wraps when it runs out of room, so the
+                // line gets more room than any snippet needs and the row
+                // clips it at its edge.
+                v.row("line", ui.Box { w: .Fixed { pt: LINE_W } }) { mut v =>
                     v.text("before", cut.before, plain)
                     v.text("word", cut.word, strong)
                     v.text("after", cut.after, plain)
@@ -135,6 +202,51 @@ fn draw_results(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
             .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
             _ => .Pass,
         }
+    }
+}
+
+/// The right side: the whole message for the selected result. `v.scroll`
+/// handles the wheel itself. Its key holds the message's number, so picking
+/// another result starts a new pane at the top.
+fn draw_preview(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let pane = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.all(14.0) })
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let mono = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let .Some(hit) = state.chosen() else {
+        v.col("hint", ui.Box { h: .Fill, gap: 6.0, style: pane }) { mut v =>
+            v.text("what", hint(state), plain)
+            v.text("keys", "Up and Down choose a result · Return copies the command to resume it · Cmd+R reads the sessions again · Esc clears", muted)
+        }
+        return
+    }
+    let message = state.corpus.messages[hit.message.to_u64()]
+    v.scroll("message ${hit.message}", ui.Box { h: .Fill, gap: 10.0, style: pane }) { mut v =>
+        v.text("meta", meta_of(state, state.selected), muted)
+        v.text_box("resume", resume_of(state, hit), .Fill, .Hug, mono)
+        for k in 0..message.pieces.to_u64() {
+            v.text_box("piece $k", state.corpus.piece_text(message.first_piece.to_u64() + k), .Fill, .Hug, plain)
+        }
+    }
+}
+
+fn hint(state: State) -> str {
+    if !state.ready { return "Reading sessions…" }
+    if state.words.is_empty() { "Type to search what you and Claude wrote." } else { "Nothing matches." }
+}
+
+/// The command that gets back into the session of `hit`, or why there is none.
+pub fn resume_of(state: State, hit: Match) -> str {
+    claude_search.resume_line(state.corpus.hit(hit, 0))
+}
+
+fn draw_footer(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let loud = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    v.row("footer", ui.Box { h: .Fixed { pt: FOOTER_H }, align: .Center }) { mut v =>
+        v.text("numbers", footer(state), muted)
+        v.space()
+        v.text("notice", state.notice, loud)
     }
 }
 
@@ -179,7 +291,8 @@ pub fn footer(state: State) -> str {
     if !state.ready { return "Reading sessions…" }
     let searched = "${state.corpus.files} ${if state.corpus.files == 1 { "session" } else { "sessions" }} searched"
     if state.words.is_empty() { return "$searched · read in ${millis(state.load_ns)} ms · type to search" }
-    "${state.hits.len()} matches · $searched · last search ${millis(state.search_ns)} ms"
+    let matches = if state.hits.len() == 1 { "1 match" } else { "${state.hits.len()} matches" }
+    "$matches · $searched · last search ${millis(state.search_ns)} ms"
 }
 
 /// Nanoseconds as milliseconds with two decimals: 1234567 is "1.23".
@@ -194,25 +307,86 @@ pub fn millis(ns: u64) -> str {
 pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Started => {
-            cmds.focus(ui.key("root").child("q"))
+            cmds.focus(box_id())
             state.reload = true
         }
         .Typed { text } => {
             state.query = text
+            state.notice = ""
             search(mut state)
         }
         .Wheel { dy } => { let _ = state.list.scroll_by(dy) }
         .Resized { height } => {
             state.view_h = std.num.max(height - CHROME_H, ROW_H)
             state.list.view = ui.engine.height_units(state.view_h)
+            reveal(mut state)
         }
-        .Reload => state.reload = true,
+        .Move { by } => {
+            state.notice = ""
+            select(mut state, state.selected.to_i64() + by)
+        }
+        .Pick { row } => {
+            state.notice = ""
+            select(mut state, row.to_i64())
+            // The click took the cursor out of the box: put it back.
+            cmds.focus(box_id())
+        }
+        .Copy => copy(mut state),
+        .Copied { ok } => state.notice = if ok { "Copied" } else { "Could not reach the clipboard" },
+        .Escape => {
+            if state.query.is_empty() {
+                cmds.quit()
+            } else {
+                state.query = ""
+                state.notice = ""
+                search(mut state)
+            }
+        }
+        .Reload => {
+            state.notice = "Reading sessions…"
+            state.reload = true
+        }
         .Loaded { took_ns } => {
             state.ready = true
             state.load_ns = took_ns
+            state.notice = ""
             search(mut state)
         }
     }
+}
+
+/// The search box, named by the keys on the way down to it.
+pub fn box_id() -> ui.Id { ui.key("root").child("q") }
+
+/// Selects row `row`, kept inside the list, and scrolls it into view.
+fn select(mut state: State, row: i64) {
+    if state.hits.is_empty() { return }
+    state.selected = std.num.clamp(row, 0, state.hits.len().to_i64() - 1).to_u64()
+    reveal(mut state)
+}
+
+/// Scrolls the list just far enough to show the selected row. `scroll_to`
+/// and `offset` count in 1/64 of a point, like the row heights.
+fn reveal(mut state: State) {
+    let top = state.selected.to_i64() * ui.engine.units(ROW_H)
+    let bottom = top + ui.engine.units(ROW_H)
+    let offset = state.list.offset()
+    if top < offset {
+        let _ = state.list.scroll_to(top)
+    } else if bottom > offset + state.list.view {
+        let _ = state.list.scroll_to(bottom - state.list.view)
+    }
+}
+
+/// Return: leaves the resume command in `state.copy` for the main loop. A
+/// prompt that is only in history has no session left, so nothing is copied.
+fn copy(mut state: State) {
+    let .Some(hit) = state.chosen() else { return }
+    if state.corpus.messages[hit.message.to_u64()].source is .History {
+        state.notice = "No session left to resume: nothing copied"
+        return
+    }
+    state.copy = resume_of(state, hit)
 }
 
 /// Searches the text in memory for what is in the box, and times it.
@@ -220,6 +394,7 @@ pub fn search(mut state: State) {
     let started = std.perf.now_ns()
     state.words = claude_search.lower_words([state.query.clone()])
     state.corpus.search(state.words, mut state.hits)
+    state.selected = 0
     state.list = list_of(state.hits.len(), state.view_h)
     state.search_ns = std.perf.now_ns() - started
 }

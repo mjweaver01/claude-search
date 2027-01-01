@@ -3,14 +3,23 @@ namespace claude_search.window.shots
 // Pictures of the window without a screen: the real renderer and fonts draw
 // into memory, over made-up sessions only.
 //   blood run claude_search.window.shots.main -- OUT_FOLDER
-// writes one PNG per step there.
+// writes one PNG per step there. Add `--real --copy` to open the window on
+// the screen and put the made-up resume command on the real clipboard, the
+// way the window does on Return.
 
 const WORDS: [str; 8] = ["parser", "window", "search box", "deploy", "JSON", "tests", "footer", "clipboard"]
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live } {
         let out = std.sys.Env.arg(0) ?? "."
-        let runner = ui.app.Runner.open_headless<claude_search.window.Win, claude_search.window.Msg>()
+        let flags = std.os.args()
+        // `--real` opens the window on the screen for a moment. Only a real
+        // window can reach the clipboard, so `--copy` needs it.
+        let runner = if flags.contains("--real") {
+            ui.app.Runner.open<claude_search.window.Win, claude_search.window.Msg>()
+        } else {
+            ui.app.Runner.open_headless<claude_search.window.Win, claude_search.window.Msg>()
+        }
         defer runner.close()
         runner.set_quit_policy(.Explicit)
         runner.set_idle_wait_ms(0)
@@ -20,9 +29,29 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         state.reload = false
         state.corpus = made_up(400)
         send(mut runner, mut state, .Loaded { took_ns: 17420000 })
-        shot(mut runner, mut state, out, "1-empty")
+        shot(mut runner, mut state, out, "1-open")
         send(mut runner, mut state, .Typed { text: "parser" })
         shot(mut runner, mut state, out, "2-results")
+        send(mut runner, mut state, .Move { by: 3 })
+        shot(mut runner, mut state, out, "3-claude-reply-selected")
+        send(mut runner, mut state, .Move { by: 30 })
+        shot(mut runner, mut state, out, "4-scrolled-by-down")
+        send(mut runner, mut state, .Copy)
+        if flags.contains("--copy") {
+            claude_search.window.copy_out(mut runner, mut state)
+        } else {
+            state.copy = ""
+            send(mut runner, mut state, .Copied { ok: true })
+        }
+        shot(mut runner, mut state, out, "5-copied")
+        send(mut runner, mut state, .Typed { text: "old prompt" })
+        send(mut runner, mut state, .Copy)
+        shot(mut runner, mut state, out, "6-history-no-session")
+        send(mut runner, mut state, .Typed { text: "zebra" })
+        shot(mut runner, mut state, out, "7-nothing")
+        send(mut runner, mut state, .Typed { text: "fox" })
+        send(mut runner, mut state, .Wheel { dy: 700.0 })
+        shot(mut runner, mut state, out, "8-wheel")
         0
     }
 }
