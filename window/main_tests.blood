@@ -252,3 +252,25 @@ test "a shorter window keeps the selected row in view" {
     assert fake.state.view_h == 112.0
     assert fake.state.list.offset() == ui.engine.units(13.0 * ROW_H - 112.0)
 }
+
+test "everything starts below the Mac's title bar" {
+    let fake = Fake.open(many(40))
+    fake.type_text("parser")
+    assert fake.state.view_h == 492.0
+    fake.send(.Titlebar { top: 28.0 })
+    fake.frame()
+    assert top_pad(fake.state) == 32.0
+    assert fake.state.view_h == 472.0
+    // A click where the box used to be, under the title bar, types nowhere
+    // new: the box is 20 pt lower, and so are the rows.
+    fake.input(.Down { x: 100.0, y: 20.0 + 152.0 + 3.5 * ROW_H })
+    fake.input(.Up { x: 100.0, y: 20.0 + 152.0 + 3.5 * ROW_H })
+    assert fake.state.selected == 3
+    // Full screen has no title bar: the room comes back.
+    fake.send(.Titlebar { top: 0.0 })
+    assert fake.state.view_h == 492.0
+    // A resize keeps the title bar in the sum.
+    fake.send(.Titlebar { top: 28.0 })
+    fake.send(.Resized { height: 500.0 })
+    assert fake.state.view_h == 500.0 - 188.0 - 20.0
+}

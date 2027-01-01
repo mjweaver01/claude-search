@@ -78,6 +78,9 @@ pub enum Msg {
     System { dark: bool },
     /// Cmd+D: switch between light and dark by hand.
     FlipTheme,
+    /// The main loop measured how far the Mac's title bar reaches down
+    /// into the window. It is 0 in full screen.
+    Titlebar { top: f32 },
 }
 
 pub struct State {
@@ -105,6 +108,12 @@ pub struct State {
     /// The bar under the pointer, or -1.
     hover: i64 = -1,
     dark: bool = true,
+    /// The height of the Mac's title bar, which lies over the top of the
+    /// window with the close, minimise and zoom dots in it. Everything drawn
+    /// starts below it.
+    titlebar: f32 = 0.0,
+    /// The window's height, as last told by `Resized`.
+    window_h: f32 = WINDOW_H,
     /// The size the window opens at.
     open_w: f32 = WINDOW_W,
     open_h: f32 = WINDOW_H,
@@ -148,10 +157,20 @@ pub fn main() -> u8 {
                 let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
             }
             copy_out(mut runner, mut state)
+            clear_titlebar(mut runner, mut state)
             open = runner.next(mut state, shell, draw, on)
         }
         0
     }
+}
+
+/// Asks the window how far the Mac's title bar reaches down into it, and
+/// tells `on` when that changed. Asked on every turn, because the bar goes
+/// away in full screen. Without a real window the answer is 0.
+pub fn clear_titlebar(mut runner: ui.app.Runner<Win, Msg>, mut state: State) needs { ui.WindowHost } {
+    let top = state.titlebar
+    let _ = runner.with_window(.Main) { mut window => top = window.titlebar_insets().top }
+    if top != state.titlebar { let _ = runner.send(mut state, .Main, .Titlebar { top }, on) }
 }
 
 /// Puts `state.copy` on the clipboard and tells `on` how it went. `ui.Cmds`
@@ -206,7 +225,8 @@ pub fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
 /// reads the state: no searching and no files here.
 pub fn draw_window(state: State, mut v: ui.View<Msg>) {
     let theme = theme_of(state)
-    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
+    let pad = ui.Insets { left: 12.0, top: top_pad(state), right: 12.0, bottom: 12.0, specified: true }
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
         v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
         // `on_key` right after the field wins over the field's own keys, so
@@ -514,9 +534,12 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Wheel { dy } => { let _ = state.list.scroll_by(dy) }
         .Resized { height } => {
-            state.view_h = std.num.max(height - CHROME_H, ROW_H)
-            state.list.view = ui.engine.height_units(state.view_h)
-            reveal(mut state)
+            state.window_h = height
+            fit(mut state)
+        }
+        .Titlebar { top } => {
+            state.titlebar = top
+            fit(mut state)
         }
         .Move { by } => {
             state.notice = ""
@@ -566,6 +589,20 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.pinned = true
         }
     }
+}
+
+/// The room above the search box: 12 points, or enough to clear the Mac's
+/// title bar with 4 points to spare.
+pub fn top_pad(state: State) -> f32 {
+    std.num.max(12.0, state.titlebar + 4.0)
+}
+
+/// Works out how tall the list is from the window's height, and keeps the
+/// selected row in view.
+fn fit(mut state: State) {
+    state.view_h = std.num.max(state.window_h - CHROME_H - (top_pad(state) - 12.0), ROW_H)
+    state.list.view = ui.engine.height_units(state.view_h)
+    reveal(mut state)
 }
 
 /// The search box, named by the keys on the way down to it.

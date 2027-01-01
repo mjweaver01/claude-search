@@ -41,6 +41,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         state.reload = false
         state.corpus = made_up(400)
         send(mut runner, mut state, .Resized { height: state.open_h })
+        // A real window has the Mac's title bar over its top 28 points or
+        // so. `--titlebar` leaves that room, to see the layout under it.
+        if flags.contains("--titlebar") { send(mut runner, mut state, .Titlebar { top: 28.0 }) }
+        if flags.contains("--real") {
+            claude_search.window.clear_titlebar(mut runner, mut state)
+            std.sys.Stdio.eprintln("the real window's title bar is ${state.titlebar} pt tall")
+        }
         send(mut runner, mut state, .Loaded { took_ns: 17420000 })
         shot(mut runner, mut state, out, "1-open")
         send(mut runner, mut state, .Typed { text: "parser" })

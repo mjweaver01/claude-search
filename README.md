@@ -39,7 +39,7 @@ The program reads `~/.claude/projects` and `~/.claude/history.jsonl` and nothing
 ## Build and test
 
 ```sh
-~/.local/blood/blood test                          # 77 tests on made-up samples: 46 Terminal, 31 window
+~/.local/blood/blood test                          # 78 tests on made-up samples: 46 Terminal, 32 window
 ~/.local/blood/blood check && ~/.local/blood/blood lint
 ~/.local/blood/blood build --release -o ./claude-search
 ./make-app.sh                                      # the window, as Claude Search.app in this folder
@@ -155,6 +155,10 @@ This was forced by the tests, then turned out to be the clearest shape. `ui.Scen
 - Up and Down change `state.selected`, then `reveal` scrolls just far enough to show it.
 
 The preview pane is different: `v.scroll` handles its own wheel, because one message is small enough to declare whole.
+
+### The title bar
+
+On a Mac the window's own drawing reaches up under the title bar, where the close, minimise and zoom dots are. `clear_titlebar` asks the window how tall that bar is (`window.titlebar_insets().top`, 32 points here) and sends it to `on` as `Msg.Titlebar { top }`. `top_pad` then starts everything 4 points below it, and `fit` takes the same amount off the list. It asks on every turn of the loop, because in full screen the bar is gone and the answer is 0.
 
 ### The chart
 
