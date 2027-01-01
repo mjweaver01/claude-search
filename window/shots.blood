@@ -1,0 +1,77 @@
+namespace claude_search.window.shots
+
+// Pictures of the window without a screen: the real renderer and fonts draw
+// into memory, over made-up sessions only.
+//   blood run claude_search.window.shots.main -- OUT_FOLDER
+// writes one PNG per step there.
+
+const WORDS: [str; 8] = ["parser", "window", "search box", "deploy", "JSON", "tests", "footer", "clipboard"]
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let out = std.sys.Env.arg(0) ?? "."
+        let runner = ui.app.Runner.open_headless<claude_search.window.Win, claude_search.window.Msg>()
+        defer runner.close()
+        runner.set_quit_policy(.Explicit)
+        runner.set_idle_wait_ms(0)
+        let state = claude_search.window.State.new("/made-up")
+        turn(mut runner, mut state)
+        send(mut runner, mut state, .Started)
+        state.reload = false
+        state.corpus = made_up(400)
+        send(mut runner, mut state, .Loaded { took_ns: 17420000 })
+        shot(mut runner, mut state, out, "1-empty")
+        send(mut runner, mut state, .Typed { text: "parser" })
+        shot(mut runner, mut state, out, "2-results")
+        0
+    }
+}
+
+fn turn(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State) needs { ui.WindowHost } {
+    for _ in 0..3 {
+        let _ = runner.next(mut state, claude_search.window.shell, claude_search.window.draw, claude_search.window.on)
+    }
+}
+
+fn send(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State, move msg: claude_search.window.Msg) needs { ui.WindowHost } {
+    let _ = runner.send(mut state, .Main, move msg, claude_search.window.on)
+    turn(mut runner, mut state)
+}
+
+/// Draws, then asks the renderer to save the frame as a PNG.
+fn shot(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State, out: str, name: str)
+    needs { ui.WindowHost, std.sys.Stdio }
+{
+    turn(mut runner, mut state)
+    let path = std.path.join(out, "$name.png")
+    let saved = false
+    let _ = runner.with_window(.Main) { mut w => saved = w.screenshot(path) }
+    std.sys.Stdio.eprintln(if saved { "saved $path" } else { "could not save $path" })
+}
+
+/// `count` made-up messages in one made-up session, a minute apart.
+pub fn made_up(count: u64) -> claude_search.window.Corpus needs { std.sys.Clock } {
+    let part = claude_search.window.Part { sessions: ["0000-made-up"] }
+    let lines = ""
+    for i in 0..count {
+        let minute = i % 60
+        let hour = (i / 60) % 24
+        let stamp = "2026-12-${pad(1 + i / 1440)}T${pad(hour)}:${pad(minute)}:00.000Z"
+        let word = WORDS[i % WORDS.len()]
+        if i % 2 == 0 {
+            lines.push("{\"type\":\"user\",\"uuid\":\"u-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/demo-${i % 3}\",\"message\":{\"role\":\"user\",\"content\":\"Made-up request $i: please look at the $word and tell me why the parser stops at line ${i * 7}.\"}}\n")
+        } else {
+            lines.push("{\"type\":\"assistant\",\"uuid\":\"a-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/demo-${i % 3}\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Made-up reply $i about the $word.\\n\\nThe Parser reads one line at a time. It stopped because the line had no closing brace, so I changed it to skip that line and count it.\\n\\n1. Read the line\\n2. Check it is whole\\n3. Parse it\\n\\nA long line follows to show wrapping: the quick brown fox jumps over the lazy dog, again and again, until the pane has to wrap the text onto the next line without cutting a word in two.\"}]}}\n")
+        }
+    }
+    claude_search.window.keep_lines(lines, 0, mut part)
+    let history = claude_search.window.Part { source: .History }
+    claude_search.window.keep_history("{\"display\":\"made-up old prompt about a parser\",\"timestamp\":1798500000000,\"project\":\"/Users/me/Websites/old\",\"sessionId\":\"gone\"}\n", Set.new(), mut history)
+    let corpus = claude_search.window.merge([part, history], true)
+    corpus.files = 1
+    corpus
+}
+
+fn pad(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}

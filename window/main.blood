@@ -1,10 +1,15 @@
 namespace claude_search.window
 
-// The Mac window. Stage 2, step 2: every key runs the Terminal tool's search
-// over the files and shows the results in a long list.
+// The Mac window. Read this file top to bottom:
+//   State  what the window remembers between frames
+//   Msg    everything that can happen to it
+//   main   the loop: take a turn, then do the work `on` asked for
+//   draw   turns a State into boxes and text
+//   on     changes the State for one Msg
+// The text being searched lives in corpus.blood.
 
 /// The height of one result row, in points.
-const ROW_H: f32 = 46.0
+pub const ROW_H: f32 = 46.0
 
 /// Everything in the window that is not the list: padding, box, footer.
 const CHROME_H: f32 = 100.0
@@ -14,31 +19,42 @@ pub enum Win { Main }
 
 @derive(Eq, Show)
 pub enum Msg {
+    /// The window is open: put the cursor in the box and read the sessions.
     Started,
+    /// The text in the box changed.
     Typed { text: str },
+    /// The wheel or trackpad moved over the results.
     Wheel { dy: f32 },
+    /// The window has a new height.
     Resized { height: f32 },
+    /// Cmd+R: read the sessions again.
+    Reload,
+    /// The main loop finished reading the sessions.
+    Loaded { took_ns: u64 },
 }
-
-/// One result, already turned into the text its row shows.
-pub struct Row { meta: str, line: str }
 
 pub struct State {
     claude_dir: str,
+    corpus: Corpus = Corpus {},
+    /// False until the sessions have been read once.
+    ready: bool = false,
+    load_ns: u64 = 0,
     query: str = "",
-    stale: bool = false,
-    rows: Vec<Row> = [],
+    words: Vec<str> = [],
+    hits: Vec<Match> = [],
     list: ui.VList,
     view_h: f32 = 540.0,
-    files: u64 = 0,
     search_ns: u64 = 0,
+    /// Work for the main loop, which is the only place that touches files.
+    reload: bool = false,
 }
 
 pub fn State.new(move claude_dir: str) -> State {
     State { claude_dir, list: list_of(0, 540.0) }
 }
 
-/// A list of `count` rows of the same height.
+/// A list of `count` rows of the same height. `ui.VList` wants heights in
+/// 1/64 of a point, which is what `ui.engine.units` gives.
 fn list_of(count: u64, view_h: f32) -> ui.VList {
     let heights: Vec<i64> = [ui.engine.units(ROW_H) for _ in 0..count]
     let heads: Vec<bool> = [false for _ in 0..count]
@@ -46,7 +62,7 @@ fn list_of(count: u64, view_h: f32) -> ui.VList {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
         let state = State.new(claude_search.claude_home())
@@ -54,13 +70,15 @@ pub fn main() -> u8 {
         if !runner.is_open(.Main) { return 2 }
         let _ = runner.send(mut state, .Main, .Started, on)
         while open {
-            open = runner.next(mut state, shell, draw, on)
-            // `on` only notes that the box changed. The search reads files,
-            // so it runs here, between turns, and the window is drawn again.
-            if state.stale {
-                search_files(mut state)
-                runner.invalidate(.Main)
+            // `on` cannot read files: it only notes what it wants. The
+            // reading happens here, between turns, and comes back as a Msg.
+            if state.reload {
+                state.reload = false
+                let started = std.perf.now_ns()
+                state.corpus = load(state.claude_dir, 1)
+                let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
             }
+            open = runner.next(mut state, shell, draw, on)
         }
         0
     }
@@ -75,35 +93,93 @@ fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
     draw_window(state, mut v)
 }
 
+/// The whole window. `draw` may run more than once for one frame, so it only
+/// reads the state: no searching and no files here.
 pub fn draw_window(state: State, mut v: ui.View<Msg>) {
     let theme = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
     let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
-    let body = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
         v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
-        let at = state.list.shown()
-        v.list("results", ui.Box { h: .Fill }, at) { mut v =>
-            for i in at.first..at.end {
-                v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(6.0, 5.0) }) { mut v =>
-                    v.text("meta", state.rows[i].meta, muted)
-                    v.text("line", state.rows[i].line, body)
+        draw_results(state, theme, mut v)
+        v.text("footer", footer(state), muted)
+    }
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
+}
+
+/// The long list. `state.list.shown()` says which rows are on screen, and
+/// only those are declared, however many matches there are.
+fn draw_results(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let strong = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let at = state.list.shown()
+    v.list("results", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let cut = cut_of(state, i)
+            v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(6.0, 5.0), style: clipped }) { mut v =>
+                v.text("meta", meta_of(state, i), muted)
+                v.row("line", ui.Box { h: .Hug }) { mut v =>
+                    v.text("before", cut.before, plain)
+                    v.text("word", cut.word, strong)
+                    v.text("after", cut.after, plain)
                 }
             }
         }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            match ev.kind {
-                .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
-                _ => .Pass,
-            }
+    }
+    // `v.list` does not scroll by itself: the wheel arrives as an input on
+    // the list, goes to `on` as a message, and `on` moves the list.
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
+            _ => .Pass,
         }
-        v.text("footer", footer(state), muted)
     }
 }
 
-fn footer(state: State) -> str {
-    if state.query.trim().is_empty() { return "Type to search your Claude Code sessions." }
-    "${state.rows.len()} matches · ${state.files} sessions searched · ${millis(state.search_ns)} ms"
+/// One line of a row in three pieces, so the matching word can be coloured.
+pub struct Cut { before: str, word: str, after: str }
+
+/// The line of context for result `i`, cut around the first word.
+pub fn cut_of(state: State, i: u64) -> Cut {
+    let hit = state.hits[i]
+    let size = state.words[0].len()
+    let text = state.corpus.piece_text(hit.piece.to_u64())
+    let at = hit.at.to_u64()
+    let line = claude_search.snippet(text, at, size)
+    // `snippet` starts up to BEFORE bytes ahead of the word, on a character
+    // boundary, and puts "…" in front when it cut something off.
+    let from = text.floor_char_boundary(at - std.num.min(at, claude_search.BEFORE))
+    let word_at = at - from + if from > 0 { "…".len() } else { 0 }
+    Cut {
+        before: line[0..word_at].clone(),
+        word: line[word_at..word_at + size].clone(),
+        after: line[word_at + size..line.len()].clone(),
+    }
+}
+
+/// "2026-12-30 14:05  demo  me" for result `i`.
+pub fn meta_of(state: State, i: u64) -> str {
+    let hit = state.hits[i]
+    let message = state.corpus.messages[hit.message.to_u64()]
+    let out = ""
+    std.time.push_civil(mut out, std.time.utc(std.time.Timestamp { ns: message.local_ms * 1000000 }), "%F %H:%M")
+    out.push("  ${claude_search.repo_name(state.corpus.places[message.place.to_u64()])}  ")
+    out.push(who_of(state.corpus.pieces[hit.piece.to_u64()].who, message.source))
+    out
+}
+
+fn who_of(who: claude_search.Who, source: claude_search.Source) -> str {
+    let name = if who is .Me { "me" } else { "claude" }
+    if source is .History { "$name (history)" } else { name }
+}
+
+pub fn footer(state: State) -> str {
+    if !state.ready { return "Reading sessions…" }
+    let searched = "${state.corpus.files} ${if state.corpus.files == 1 { "session" } else { "sessions" }} searched"
+    if state.words.is_empty() { return "$searched · read in ${millis(state.load_ns)} ms · type to search" }
+    "${state.hits.len()} matches · $searched · last search ${millis(state.search_ns)} ms"
 }
 
 /// Nanoseconds as milliseconds with two decimals: 1234567 is "1.23".
@@ -113,38 +189,37 @@ pub fn millis(ns: u64) -> str {
     "${hundredths / 100}.${if cents < 10 { "0" } else { "" }}$cents"
 }
 
+/// Changes the state for one message. It reads no files and asks for no
+/// services, so the tests can call it without a window.
 pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Started => cmds.focus(ui.key("root").child("q")),
+        .Started => {
+            cmds.focus(ui.key("root").child("q"))
+            state.reload = true
+        }
         .Typed { text } => {
             state.query = text
-            state.stale = true
+            search(mut state)
         }
         .Wheel { dy } => { let _ = state.list.scroll_by(dy) }
         .Resized { height } => {
             state.view_h = std.num.max(height - CHROME_H, ROW_H)
             state.list.view = ui.engine.height_units(state.view_h)
         }
+        .Reload => state.reload = true,
+        .Loaded { took_ns } => {
+            state.ready = true
+            state.load_ns = took_ns
+            search(mut state)
+        }
     }
 }
 
-/// Runs the Terminal tool's search for what is in the box and times it.
-pub fn search_files(mut state: State)
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
-{
+/// Searches the text in memory for what is in the box, and times it.
+pub fn search(mut state: State) {
     let started = std.perf.now_ns()
-    state.stale = false
-    let words = claude_search.lower_words([state.query.clone()])
-    state.rows.clear()
-    if !words.is_empty() {
-        let outcome = claude_search.search_in(state.claude_dir, claude_search.Options { words })
-        state.files = outcome.totals.files
-        for hit in outcome.kept {
-            let meta = ""
-            claude_search.push_meta(mut meta, hit)
-            state.rows.push(Row { meta, line: hit.line.clone() })
-        }
-    }
-    state.list = list_of(state.rows.len(), state.view_h)
+    state.words = claude_search.lower_words([state.query.clone()])
+    state.corpus.search(state.words, mut state.hits)
+    state.list = list_of(state.hits.len(), state.view_h)
     state.search_ns = std.perf.now_ns() - started
 }

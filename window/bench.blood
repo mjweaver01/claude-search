@@ -1,0 +1,61 @@
+namespace claude_search.window.bench
+
+// Timing on the real sessions: `blood run claude_search.window.bench.main`.
+// It prints numbers only, never any session text.
+
+const QUERIES: [str; 12] = ["e", "th", "the", "error", "blood", "function", "parser json", "claude search window", "a b c", "zzzzqqqq", "fix the test", "commit"]
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let home = claude_search.claude_home()
+        measure(home, 1, true)
+        measure(home, 10, false)
+        0
+    }
+}
+
+fn measure(home: str, times: u64, check: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Stdio }
+{
+    let started = std.perf.now_ns()
+    let corpus = claude_search.window.load(home, times)
+    let load_ns = std.perf.now_ns() - started
+    say("files x$times: read in ${claude_search.window.millis(load_ns)} ms: ${corpus.files} files, ${claude_search.megabytes(corpus.bytes)} MB on disk, ${corpus.messages.len()} messages, ${corpus.pieces.len()} pieces, ${claude_search.megabytes(corpus.text.len())} MB of text kept, ${corpus.bad_lines} bad lines, ${corpus.unread_files} unread")
+    let found: Vec<claude_search.window.Match> = []
+    let worst: u64 = 0
+    for q in 0..QUERIES.len() {
+        let words = claude_search.lower_words([QUERIES[q].clone()])
+        let best: u64 = std.u64.MAX
+        let slowest: u64 = 0
+        for _ in 0..9 {
+            let t0 = std.perf.now_ns()
+            corpus.search(words, mut found)
+            let took = std.perf.now_ns() - t0
+            best = std.num.min(best, took)
+            slowest = std.num.max(slowest, took)
+        }
+        worst = std.num.max(worst, slowest)
+        let same = if check { agrees(home, corpus, words, found) } else { "" }
+        say("  query ${q + 1} (${words.len()} words, ${QUERIES[q].len()} letters): ${found.len()} matches, best ${claude_search.window.millis(best)} ms, worst ${claude_search.window.millis(slowest)} ms of 9 $same")
+    }
+    say("  slowest search: ${claude_search.window.millis(worst)} ms")
+}
+
+/// Runs the Terminal tool's search too and says whether it agrees.
+fn agrees(home: str, corpus: claude_search.window.Corpus, words: Vec<str>, found: Vec<claude_search.window.Match>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
+    let terminal = claude_search.search_in(home, claude_search.Options { words: words.clone() })
+    if terminal.kept.len() != found.len() { return "[Terminal tool: ${terminal.kept.len()} matches, DIFFERENT]" }
+    let differ: u64 = 0
+    for i in 0..found.len() {
+        let mine = corpus.hit(found[i], words[0].len())
+        let theirs = terminal.kept[i]
+        if mine.when_ms != theirs.when_ms || mine.session != theirs.session || mine.line != theirs.line || mine.cwd != theirs.cwd { differ += 1 }
+    }
+    if differ == 0 { "[same as Terminal tool]" } else { "[Terminal tool: same count, $differ rows differ]" }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}

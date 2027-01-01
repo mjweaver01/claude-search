@@ -2,6 +2,8 @@ Package {
     name: "claude_search.window"
     version: "0.1.0"
     entry: "claude_search.window.main"
+    // The window itself never maps a file. The tests and bench.blood run the
+    // Terminal tool's search beside it to compare, and that one uses mmap.
     ffi: Ffi {}
     deps: [
         Dep { name: "claude_search", source: .Path { path: ".." } }

@@ -1,0 +1,378 @@
+namespace claude_search.window
+
+// The text the window searches, held in memory. `load` reads the session
+// files once, keeps what I typed and what Claude wrote, and closes every
+// file. `Corpus.search` then looks through that text on each key.
+
+/// Reading continues in steps of this many bytes when a slice ends mid-line.
+const TAIL_STEP: u64 = 1048576
+
+/// One run of text in `Corpus.text`: who wrote it, where it is, and which
+/// message it belongs to.
+@derive(Copy)
+pub struct Piece { who: claude_search.Who, from: u64, to: u64, message: u32 }
+
+/// One message, without its text. `place` and `session` index the corpus's
+/// lists of folders and session ids. `local_ms` is `when_ms` moved to my
+/// clock's zone, so a row can show the date without asking for the zone.
+@derive(Copy)
+pub struct Message {
+    when_ms: i64,
+    local_ms: i64,
+    place: u32,
+    session: u32,
+    source: claude_search.Source,
+    first_piece: u32,
+    pieces: u32,
+}
+
+/// One result: a message and the first of its pieces that has every word.
+/// `at` is where the first word sits inside that piece.
+@derive(Copy, Eq, Show)
+pub struct Match { message: u32, piece: u32, at: u32 }
+
+/// Everything the window searches, newest message first.
+pub struct Corpus {
+    text: str = "",
+    pieces: Vec<Piece> = [],
+    messages: Vec<Message> = [],
+    places: Vec<str> = [],
+    sessions: Vec<str> = [],
+    files: u64 = 0,
+    bytes: u64 = 0,
+    bad_lines: u64 = 0,
+    unread_files: u64 = 0,
+}
+
+/// What one worker kept from one slice of one file.
+pub struct Part {
+    text: str = "",
+    notes: Vec<Note> = [],
+    spans: Vec<Span> = [],
+    places: Vec<str> = [],
+    sessions: Vec<str> = [],
+    source: claude_search.Source = .Session,
+    modified_ns: i64 = 0,
+    bad_lines: u64 = 0,
+    unread_files: u64 = 0,
+}
+
+/// One message inside a `Part`. `place` and `session` index the part's lists.
+pub struct Note { when_ms: i64, uuid: str, place: u32, session: u32, first_span: u32, spans: u32 }
+
+/// One piece inside a `Part`: who wrote it and where it is in the part's text.
+@derive(Copy)
+pub struct Span { who: claude_search.Who, from: u64, to: u64 }
+
+/// Where one message sits before sorting: its time, and which part and note.
+@derive(Copy)
+struct Ref { when_ms: i64, modified_ns: i64, part: u32, note: u32 }
+
+/// Reads every session under `claude_dir` into memory. `times` lists the
+/// files that many times over and keeps every copy, to stand in for a bigger
+/// history when timing; the window passes 1.
+pub fn load(claude_dir: str, times: u64) -> Corpus
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let slices = claude_search.session_slices(std.path.join(claude_dir, "projects"), false)
+    let work: Vec<claude_search.Slice> = []
+    for _ in 0..times {
+        for slice in slices { work.push(slice.clone()) }
+    }
+    let parts = std.tasks.par_map_dynamic(work, 1) { slice => read_slice(slice) }
+    let live = claude_search.live_sessions(slices)
+    for _ in 0..times { parts.push(read_history(std.path.join(claude_dir, "history.jsonl"), live)) }
+    let corpus = merge(parts, times == 1)
+    for slice in slices {
+        if slice.from == 0 { corpus.files += 1 }
+        corpus.bytes += slice.to - slice.from
+    }
+    corpus
+}
+
+/// Reads one slice. A file that cannot be read is counted, not fatal.
+pub fn read_slice(slice: claude_search.Slice) -> Part needs { std.sys.Fs } {
+    let part = read_slice_lines(slice) catch {
+        std.sys.IoError { .. } => Part { unread_files: if slice.from == 0 { 1 } else { 0 } },
+    }
+    part.sessions.push(slice.session.clone())
+    part.modified_ns = slice.modified_ns
+    part
+}
+
+/// Opens the file, copies the slice's lines out of it, and closes it again.
+/// Nothing stays open or mapped while Claude Code goes on writing the file.
+fn read_slice_lines(slice: claude_search.Slice) -> Part needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.lstat(slice.path)?.len
+    let fd = std.sys.Fs.open(slice.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // One byte early, to see whether the slice starts at the start of a line.
+    let from = if slice.from > 0 { slice.from - 1 } else { 0 }
+    let to = std.num.min(slice.to, len)
+    let data: Vec<u8> = if from < to { std.sys.Fs.read_exact_at(fd, from, to - from)? } else { [] }
+    // A line that starts in the slice is read to its end, even past `to`.
+    let end = to
+    while end < len && !ends_with_newline(data) {
+        let more = std.sys.Fs.read_exact_at(fd, end, std.num.min(TAIL_STEP, len - end))?
+        end += more.len()
+        more.truncate(std.num.min(std.bytes.find_byte(more, 0, more.len(), '\n') + 1, more.len()))
+        data.append_move(move more)
+    }
+    let part = Part {}
+    let start = if slice.from == 0 { 0 } else { claude_search.first_line_start(data, 1) }
+    keep_lines(data, start, mut part)
+    part
+}
+
+fn ends_with_newline(data: [u8]) -> bool {
+    !data.is_empty() && data[data.len() - 1] == '\n'
+}
+
+/// Walks the lines of `data` from `start` and keeps the messages in `part`.
+pub fn keep_lines(data: [u8], start: u64, mut part: Part) {
+    let want = claude_search.Want { me: true, claude: true, tools: false }
+    let at = start
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        keep_line(data[at..end], want, mut part)
+        at = end + 1
+    }
+}
+
+fn keep_line(line: [u8], want: claude_search.Want, mut part: Part) {
+    if line.is_empty() { return }
+    if !claude_search.looks_whole(line) {
+        part.bad_lines += 1
+        return
+    }
+    let parsed = try claude_search.parse_line(line, want)
+    match move parsed {
+        .Ok(.Some(message)) => keep_message(message, mut part),
+        .Ok(.None) => (),
+        .Err(_) => part.bad_lines += 1,
+    }
+}
+
+fn keep_message(message: claude_search.Message, mut part: Part) {
+    let first_span = part.spans.len().to_u32()
+    for piece in message.pieces { push_span(mut part, piece.who, piece.text) }
+    part.notes.push(Note {
+        when_ms: message.when_ms,
+        uuid: message.uuid.clone(),
+        place: index_of(mut part.places, message.cwd),
+        session: 0,
+        first_span,
+        spans: message.pieces.len().to_u32(),
+    })
+}
+
+fn push_span(mut part: Part, who: claude_search.Who, text: str) {
+    let from = part.text.len()
+    part.text.push(text)
+    part.spans.push(Span { who, from, to: part.text.len() })
+}
+
+/// The index of `name` in `names`, adding it when it is new. The lists are
+/// short (one folder per session file), so a plain scan from the end is enough.
+fn index_of(mut names: Vec<str>, name: str) -> u32 {
+    let n = names.len()
+    for back in 0..n {
+        if names[n - 1 - back] == name { return (n - 1 - back).to_u32() }
+    }
+    names.push(name.clone())
+    n.to_u32()
+}
+
+/// Reads ~/.claude/history.jsonl and keeps the prompts whose session file is
+/// gone. Prompts from sessions that still exist are in the session itself.
+pub fn read_history(path: str, live: Set<str>) -> Part needs { std.sys.Fs } {
+    let part = Part { source: .History }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return part }
+    keep_history(data, live, mut part)
+    part
+}
+
+/// Walks the lines of a history file and keeps its prompts in `part`.
+pub fn keep_history(data: [u8], live: Set<str>, mut part: Part) {
+    let seen: Map<str, u32> = Map.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        keep_history_line(data[at..end], live, mut seen, mut part)
+        at = end + 1
+    }
+}
+
+fn keep_history_line(line: [u8], live: Set<str>, mut seen: Map<str, u32>, mut part: Part) {
+    if line.is_empty() { return }
+    if !claude_search.looks_whole(line) {
+        part.bad_lines += 1
+        return
+    }
+    let .Some(prompt) = (try claude_search.parse_history_line(line)).ok() else {
+        part.bad_lines += 1
+        return
+    }
+    if live.contains(prompt.session) || prompt.text.is_empty() { return }
+    let first_span = part.spans.len().to_u32()
+    push_span(mut part, .Me, prompt.text)
+    part.notes.push(Note {
+        when_ms: prompt.when_ms,
+        uuid: "",
+        place: mapped(mut seen, mut part.places, prompt.project),
+        session: mapped(mut seen, mut part.sessions, prompt.session),
+        first_span,
+        spans: 1,
+    })
+}
+
+/// Like `index_of`, with a map in front because history has many folders.
+/// Folder paths and session ids never collide, so one map serves both lists.
+fn mapped(mut seen: Map<str, u32>, mut names: Vec<str>, name: str) -> u32 {
+    if seen.get_view(name) is .Some(at) { return at }
+    let at = names.len().to_u32()
+    names.push(name.clone())
+    seen.insert(name.clone(), at)
+    at
+}
+
+/// Puts the parts together, newest message first. With `once`, a message
+/// copied into a branched session is kept once, by its `uuid`, from the most
+/// recently written file: the same rule as the Terminal tool.
+pub fn merge(parts: Vec<Part>, once: bool) -> Corpus needs { std.sys.Clock } {
+    let refs = sorted_refs(parts)
+    let corpus = Corpus {}
+    let places: Map<str, u32> = Map.new()
+    let sessions: Map<str, u32> = Map.new()
+    let zones: Map<i64, i64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for part in parts {
+        corpus.bad_lines += part.bad_lines
+        corpus.unread_files += part.unread_files
+    }
+    for r in refs {
+        let part = parts[r.part.to_u64()]
+        let note = part.notes[r.note.to_u64()]
+        if once && !note.uuid.is_empty() && !seen.insert(note.uuid.clone()) { continue }
+        let message = corpus.messages.len().to_u32()
+        let first_piece = corpus.pieces.len().to_u32()
+        for i in note.first_span..note.first_span + note.spans {
+            let span = part.spans[i.to_u64()]
+            let from = corpus.text.len()
+            corpus.text.push(part.text[span.from..span.to])
+            corpus.pieces.push(Piece { who: span.who, from, to: corpus.text.len(), message })
+        }
+        corpus.messages.push(Message {
+            when_ms: note.when_ms,
+            local_ms: note.when_ms + zone_ms(mut zones, note.when_ms),
+            place: mapped(mut places, mut corpus.places, part.places[note.place.to_u64()]),
+            session: mapped(mut sessions, mut corpus.sessions, part.sessions[note.session.to_u64()]),
+            source: part.source,
+            first_piece,
+            pieces: note.spans,
+        })
+    }
+    corpus
+}
+
+/// Every message of every part, newest first. Ties put the most recently
+/// written file first, as `claude_search.sort_newest_first` does.
+fn sorted_refs(parts: Vec<Part>) -> Vec<Ref> {
+    let refs: Vec<Ref> = []
+    for p in 0..parts.len() {
+        let part = parts[p]
+        for n in 0..part.notes.len() {
+            refs.push(Ref { when_ms: part.notes[n].when_ms, modified_ns: part.modified_ns, part: p.to_u32(), note: n.to_u32() })
+        }
+    }
+    refs.sort_by { (a: Ref, b: Ref) -> std.Ordering =>
+        let by_time = b.when_ms.cmp(a.when_ms)
+        if by_time is .Equal { b.modified_ns.cmp(a.modified_ns) } else { by_time }
+    }
+    refs
+}
+
+/// How far my clock is from UTC at `when_ms`, in milliseconds. The zone is
+/// asked once for each hour that has a message and remembered after that.
+fn zone_ms(mut zones: Map<i64, i64>, when_ms: i64) -> i64 needs { std.sys.Clock } {
+    let hour = when_ms / 3600000
+    if zones.get_view(hour) is .Some(known) { return known }
+    let stamp = std.time.Timestamp { ns: when_ms * 1000000 }
+    let offset = (std.sys.Clock.zone_offset(stamp) catch { std.sys.IoError { .. } => 0 }) * 1000
+    zones.insert(hour, offset)
+    offset
+}
+
+/// Finds every message with a piece that has all the `words`, newest first,
+/// and leaves them in `out`. `words` must be lower case.
+///
+/// One pass over the text: look for the longest word, see which piece it
+/// landed in, check the other words inside that piece only, then jump to the
+/// next piece.
+pub fn Corpus.search(corpus: Corpus, words: [str], mut out: Vec<Match>) {
+    out.clear()
+    if words.is_empty() { return }
+    let hay: [u8] = corpus.text
+    let lead = longest(words)
+    let word = words[lead]
+    let count = corpus.pieces.len()
+    let p: u64 = 0
+    let at: u64 = 0
+    let last: u64 = std.u64.MAX
+    while p < count {
+        let found = claude_search.find_word(hay, at, hay.len(), word)
+        if found == hay.len() { break }
+        while corpus.pieces[p].to <= found { p += 1 }
+        let piece = corpus.pieces[p]
+        if found + word.len() > piece.to {
+            // The word runs over the end of this piece into the next one.
+            at = found + 1
+            continue
+        }
+        if piece.message.to_u64() != last && has_others(hay, piece, words, lead) {
+            let first = if lead == 0 { found } else { claude_search.find_word(hay, piece.from, piece.to, words[0]) }
+            out.push(Match { message: piece.message, piece: p.to_u32(), at: (first - piece.from).to_u32() })
+            last = piece.message.to_u64()
+        }
+        at = piece.to
+        p += 1
+    }
+}
+
+fn longest(words: [str]) -> u64 {
+    let best: u64 = 0
+    for i in 0..words.len() {
+        if words[i].len() > words[best].len() { best = i }
+    }
+    best
+}
+
+/// True when every word but `words[lead]` is inside the piece too.
+fn has_others(hay: [u8], piece: Piece, words: [str], lead: u64) -> bool {
+    for i in 0..words.len() {
+        if i != lead && claude_search.find_word(hay, piece.from, piece.to, words[i]) == piece.to { return false }
+    }
+    true
+}
+
+/// The text of one piece.
+pub fn Corpus.piece_text(corpus: Corpus, piece: u64) -> view str {
+    let at = corpus.pieces[piece]
+    corpus.text[at.from..at.to]
+}
+
+/// A match in the Terminal tool's shape, with its one line of context.
+pub fn Corpus.hit(corpus: Corpus, found: Match, first_word: u64) -> claude_search.Hit {
+    let message = corpus.messages[found.message.to_u64()]
+    let piece = corpus.pieces[found.piece.to_u64()]
+    claude_search.Hit {
+        when_ms: message.when_ms,
+        cwd: corpus.places[message.place.to_u64()].clone(),
+        who: piece.who,
+        source: message.source,
+        line: claude_search.snippet(corpus.text[piece.from..piece.to], found.at.to_u64(), first_word),
+        session: corpus.sessions[message.session.to_u64()].clone(),
+        uuid: "",
+        modified_ns: 0,
+    }
+}

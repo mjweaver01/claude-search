@@ -6,52 +6,115 @@ namespace claude_search.window
 const MINE: str = r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-30T10:00:00.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"please add a Parser"}}"#
 const REPLY: str = r#"{"type":"assistant","uuid":"a-1","timestamp":"2026-12-30T10:00:05.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"text","text":"The parser is done."}]}}"#
 
-test "typing a word shows its matches, newest first" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.os.Libc } {
-        std.r#test.with_temp_dir("claude-search-window-test") { dir => check_typing(dir)? }?
-    }
-}
+const HISTORY: str = r#"{"display":"write a parser in zig","timestamp":1798500000000,"project":"/tmp/old","sessionId":"gone"}"#
 
-fn check_typing(dir: str)
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
-    fails { std.sys.IoError }
-{
-    let project = std.path.join(dir, "projects/-tmp-demo")
-    std.sys.Fs.make_dir_all(project)?
-    std.sys.write_text(std.path.join(project, "s-1.jsonl"), "$MINE\n$REPLY\n")?
-    let state = State.new(dir.clone())
-    let scene = ui.Scene.open<Msg>(256, 980.0, 640.0)
-    let shell = ui.FakeShell {}
-    frame(mut scene, state, mut shell)
-    send(mut scene, mut state, .Started)
-    frame(mut scene, state, mut shell)
-    assert scene.focused() == ui.key("root").child("q")
-    input(mut scene, mut state, .Commit { text: "parser" })
-    assert state.query == "parser" && state.stale
-    search_files(mut state)
-    frame(mut scene, state, mut shell)
-    assert state.rows.len() == 2
-    assert state.rows[0].line == "The parser is done."
-    assert state.files == 1
+/// A window over made-up sessions, drawn once, with the cursor in the box.
+struct Fake { state: State, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+fn Fake.open(sessions: [str]) -> Fake {
+    let part = Part { sessions: ["s-1"] }
+    for text in sessions { keep_lines("$text\n", 0, mut part) }
+    let history = Part { source: .History }
+    keep_history("$HISTORY\n", Set.new(), mut history)
+    let state = State.new("/made-up")
+    provide { std.sys.Clock.Fixed } { state.corpus = merge([part, history], true) }
+    state.corpus.files = 1
+    let fake = Fake { state, scene: ui.Scene.open<Msg>(512, 980.0, 640.0), shell: ui.FakeShell {} }
+    fake.frame()
+    fake.send(.Started)
+    fake.state.reload = false
+    fake.send(.Loaded { took_ns: 1500000 })
+    fake.frame()
+    fake
 }
 
 /// Draws one frame, as the window does after each turn.
-fn frame(mut scene: ui.Scene<Msg>, state: State, mut shell: ui.FakeShell) {
-    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_window)
+fn Fake.frame(mut fake: Fake) {
+    let _ = fake.scene.step_with(fake.state, mut fake.shell, ui.OutlineText {}, draw_window)
 }
 
 /// Hands one message to `on`, as a timer or the main loop does.
-fn send(mut scene: ui.Scene<Msg>, mut state: State, move msg: Msg) {
-    ui.dispatch_with(mut scene, mut state, move msg, draw_window) { mut s, move m, move cmds =>
+fn Fake.send(mut fake: Fake, move msg: Msg) {
+    ui.dispatch_with(mut fake.scene, mut fake.state, move msg, draw_window) { mut s, move m, move cmds =>
         on(mut s, move m, mut cmds)
         cmds
     }
 }
 
-/// One key, click or wheel turn, routed the way the real window routes it.
-fn input(mut scene: ui.Scene<Msg>, mut state: State, move ev: ui.Input) {
-    scene.input_with(mut state, ev, draw_window) { mut s, move m, move cmds =>
+/// One key, click or wheel turn, routed the way the real window routes it,
+/// then a frame.
+fn Fake.input(mut fake: Fake, move ev: ui.Input) {
+    fake.scene.input_with(mut fake.state, ev, draw_window) { mut s, move m, move cmds =>
         on(mut s, move m, mut cmds)
         cmds
     }
+    fake.frame()
+}
+
+fn Fake.type_text(mut fake: Fake, text: str) {
+    fake.input(.Commit { text: text.clone() })
+}
+
+/// True when a node with this id is in the last frame.
+fn Fake.shows(fake: Fake, id: ui.Id) -> bool {
+    fake.scene.slab.v.decl.find(id) is .Some(_)
+}
+
+fn results() -> ui.Id { ui.key("root").child("results") }
+
+test "the window opens with the cursor in the box and the sessions read" {
+    let fake = Fake.open([MINE, REPLY])
+    assert fake.scene.focused() == ui.key("root").child("q")
+    assert fake.state.ready
+    assert fake.state.corpus.messages.len() == 3
+    assert footer(fake.state) == "1 session searched · read in 1.50 ms · type to search"
+}
+
+test "each key updates the results, newest first" {
+    let fake = Fake.open([MINE, REPLY])
+    fake.type_text("p")
+    assert fake.state.query == "p"
+    assert fake.state.hits.len() == 3
+    fake.type_text("arser")
+    assert fake.state.query == "parser"
+    assert fake.state.hits.len() == 3
+    assert meta_of(fake.state, 0) == "2026-12-30 10:00  demo  claude"
+    assert meta_of(fake.state, 2) == "2026-12-28 23:20  old  me (history)"
+    assert fake.shows(results().index(0)) && fake.shows(results().index(2))
+    assert !fake.shows(results().index(3))
+    fake.type_text(" done")
+    assert fake.state.hits.len() == 1
+    assert footer(fake.state).starts_with("1 matches · 1 session searched · last search ")
+}
+
+test "a row shows the match in three pieces" {
+    let fake = Fake.open([MINE, REPLY])
+    fake.type_text("PARS")
+    let newest = cut_of(fake.state, 0)
+    assert newest.before == "The " && newest.word == "pars" && newest.after == "er is done."
+    let mine = cut_of(fake.state, 1)
+    assert mine.before == "please add a " && mine.word == "Pars" && mine.after == "er"
+}
+
+test "nothing matches" {
+    let fake = Fake.open([MINE, REPLY])
+    fake.type_text("zebra")
+    assert fake.state.hits.is_empty()
+    assert !fake.shows(results().index(0))
+    assert footer(fake.state).starts_with("0 matches")
+}
+
+test "Cmd+R asks the main loop to read the sessions again" {
+    let fake = Fake.open([MINE])
+    fake.type_text("parser")
+    assert !fake.state.reload
+    fake.input(.Key { key: .Char { ch: 'r' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.reload
+    assert fake.state.query == "parser"
+}
+
+test "milliseconds are shown with two decimals" {
+    assert millis(1234567) == "1.23"
+    assert millis(50000) == "0.05"
+    assert millis(8000000) == "8.00"
 }

@@ -1,0 +1,102 @@
+namespace claude_search.window
+
+// The in-memory search must give what the Terminal tool gives. These tests
+// write made-up sessions to a temporary folder and run both over it.
+
+const ASK: str = r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-30T10:00:00.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"please add a Parser for JSON"}}"#
+const ANSWER: str = r#"{"type":"assistant","uuid":"a-1","timestamp":"2026-12-30T10:00:05.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"text","text":"The parser is done."},{"type":"text","text":"It reads json and YAML."}]}}"#
+const TOOL: str = r#"{"type":"assistant","uuid":"a-2","timestamp":"2026-12-30T10:00:03.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"run parser"}}]}}"#
+const REMINDER: str = r#"{"type":"user","uuid":"u-3","timestamp":"2026-12-30T10:00:07.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"<system-reminder>the parser reminder</system-reminder>"}}"#
+const BLOCKS: str = r#"{"type":"user","uuid":"u-4","timestamp":"2026-12-30T11:00:00.000Z","cwd":"/tmp/demo/.claude/worktrees/w1","message":{"role":"user","content":[{"type":"text","text":"now test it"},{"type":"text","text":"the parser \"quoted\" path\nsecond line about json"}]}}"#
+const OTHER: str = r#"{"type":"user","uuid":"u-5","timestamp":"2026-12-31T09:30:00.000Z","cwd":"/tmp/other repo","message":{"role":"user","content":"Deploy the parser to staging"}}"#
+const HALF: str = r#"{"type":"user","uuid":"u-6","message":{"role":"user","content":"the parser cra"#
+const GONE: str = r#"{"display":"write a parser in zig","timestamp":1798639509000,"project":"/tmp/old","sessionId":"gone"}"#
+const LIVE: str = r#"{"display":"test the parser","timestamp":1798639509001,"project":"/tmp/demo","sessionId":"s-1"}"#
+
+const QUERIES: [str; 12] = ["parser", "PARSER", "json", "parser json", "json parser", "the", "e", "zig", "\"quoted\"", "deploy staging", "second line", "nothing-here"]
+
+fn lines(parts: [str]) -> str {
+    let text = ""
+    for part in parts {
+        text.push(part)
+        text.push("\n")
+    }
+    text
+}
+
+/// A made-up ~/.claude: two sessions, a branch that copies a message, a
+/// half-written line, and a history file.
+fn write_sessions(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let demo = std.path.join(dir, "projects/-tmp-demo")
+    let other = std.path.join(dir, "projects/-tmp-other-repo")
+    std.sys.Fs.make_dir_all(demo)?
+    std.sys.Fs.make_dir_all(other)?
+    let first = lines([ASK, TOOL, ANSWER, REMINDER])
+    first.push(HALF)
+    std.sys.write_text(std.path.join(demo, "s-1.jsonl"), first)?
+    std.sys.write_text(std.path.join(demo, "s-2.jsonl"), lines([ASK, ANSWER, BLOCKS]))?
+    std.sys.write_text(std.path.join(other, "s-3.jsonl"), lines([OTHER]))?
+    std.sys.write_text(std.path.join(dir, "history.jsonl"), lines([GONE, LIVE]))?
+}
+
+/// One hit as text, without the fields only the Terminal tool fills in.
+fn show(hit: claude_search.Hit) -> str {
+    "${hit.when_ms} ${hit.cwd} ${hit.who} ${hit.source is .History} ${hit.session} ${hit.line}"
+}
+
+fn compare(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    write_sessions(dir)?
+    let corpus = load(dir, 1)
+    assert corpus.files == 3
+    assert corpus.bad_lines == 1
+    let found: Vec<Match> = []
+    for query in QUERIES {
+        let words = claude_search.lower_words([query.clone()])
+        let terminal = claude_search.search_in(dir, claude_search.Options { words: words.clone() })
+        corpus.search(words, mut found)
+        assert found.len() == terminal.kept.len()
+        for i in 0..found.len() {
+            assert show(corpus.hit(found[i], words[0].len())) == show(terminal.kept[i])
+        }
+    }
+}
+
+test "the search in memory gives what the Terminal tool gives" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.os.Libc } {
+        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => compare(dir)? }?
+    }
+}
+
+fn check_shape(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_sessions(dir)?
+    let corpus = load(dir, 1)
+    // ASK and ANSWER are in two files and kept once each; REMINDER and TOOL
+    // hold nothing to search; GONE comes from history.
+    assert corpus.messages.len() == 5
+    assert corpus.pieces.len() == 7
+    assert corpus.messages[0].when_ms > corpus.messages[1].when_ms
+    let found: Vec<Match> = []
+    corpus.search(["json"], mut found)
+    assert found.len() == 3
+    // The newest match is the second block of BLOCKS, not its first.
+    assert corpus.piece_text(found[0].piece.to_u64()).starts_with("the parser")
+    assert corpus.messages[found[0].message.to_u64()].pieces == 2
+    assert load(dir, 3).messages.len() == 21
+}
+
+test "messages are kept once, newest first, with their pieces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => check_shape(dir)? }?
+    }
+}
+
+test "a slice that starts or ends inside a line still keeps whole lines" {
+    let data = lines([ASK, ANSWER, OTHER])
+    let whole = Part {}
+    keep_lines(data, 0, mut whole)
+    assert whole.notes.len() == 3
+    let from_second = Part {}
+    keep_lines(data, claude_search.first_line_start(data, 5), mut from_second)
+    assert from_second.notes.len() == 2
+    assert from_second.notes[0].uuid == "a-1"
+}
