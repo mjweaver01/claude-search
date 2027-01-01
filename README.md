@@ -169,3 +169,7 @@ On a real history of about 150 MB, the window reads everything in about 20 ms at
 - **The app is not signed for sharing.** `make-app.sh` builds it for the Mac it runs on. Build it on each Mac that uses it.
 - **Dark mode** is read from a preferences file. If macOS stops keeping the key there, the window opens light and Cmd+D still works.
 - **The chart** counts messages, not sessions, by your local date. The four coloured repos are the busiest overall, so a search that only matches small repos is all gray.
+
+## License
+
+[MIT](LICENSE).
