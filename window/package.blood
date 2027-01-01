@@ -2,6 +2,7 @@ Package {
     name: "claude_search.window"
     version: "0.1.0"
     entry: "claude_search.window.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "claude_search", source: .Path { path: ".." } }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

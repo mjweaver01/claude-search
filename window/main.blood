@@ -1,46 +1,150 @@
 namespace claude_search.window
 
-// The Mac window. Stage 2, step 1: a search box over an empty list.
+// The Mac window. Stage 2, step 2: every key runs the Terminal tool's search
+// over the files and shows the results in a long list.
+
+/// The height of one result row, in points.
+const ROW_H: f32 = 46.0
+
+/// Everything in the window that is not the list: padding, box, footer.
+const CHROME_H: f32 = 100.0
 
 @derive(Copy, Eq, Show)
 pub enum Win { Main }
 
 @derive(Eq, Show)
-pub enum Msg { Started, Typed { text: str } }
+pub enum Msg {
+    Started,
+    Typed { text: str },
+    Wheel { dy: f32 },
+    Resized { height: f32 },
+}
 
-pub struct State { query: str = "" }
+/// One result, already turned into the text its row shows.
+pub struct Row { meta: str, line: str }
+
+pub struct State {
+    claude_dir: str,
+    query: str = "",
+    stale: bool = false,
+    rows: Vec<Row> = [],
+    list: ui.VList,
+    view_h: f32 = 540.0,
+    files: u64 = 0,
+    search_ns: u64 = 0,
+}
+
+pub fn State.new(move claude_dir: str) -> State {
+    State { claude_dir, list: list_of(0, 540.0) }
+}
+
+/// A list of `count` rows of the same height.
+fn list_of(count: u64, view_h: f32) -> ui.VList {
+    let heights: Vec<i64> = [ui.engine.units(ROW_H) for _ in 0..count]
+    let heads: Vec<bool> = [false for _ in 0..count]
+    ui.VList.from(count, 0, heights, heads, view_h, ROW_H * 4.0)
+}
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
-        let state = State {}
+        let state = State.new(claude_search.claude_home())
         let open = runner.next(mut state, shell, draw, on)
         if !runner.is_open(.Main) { return 2 }
         let _ = runner.send(mut state, .Main, .Started, on)
-        while open { open = runner.next(mut state, shell, draw, on) }
+        while open {
+            open = runner.next(mut state, shell, draw, on)
+            // `on` only notes that the box changed. The search reads files,
+            // so it runs here, between turns, and the window is drawn again.
+            if state.stale {
+                search_files(mut state)
+                runner.invalidate(.Main)
+            }
+        }
         0
     }
 }
 
 fn shell(_state: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window(.Main, "Claude Search", 980.0, 640.0)
+    sh.on_change { info => Msg.Resized { height: info.h } }
 }
 
 fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
+    draw_window(state, mut v)
+}
+
+pub fn draw_window(state: State, mut v: ui.View<Msg>) {
     let theme = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let body = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
         v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
-        v.col("results", ui.Box { h: .Fill }) { mut v =>
-            v.text("empty", "Type to search your Claude Code sessions.", ui.StyleId.none())
+        let at = state.list.shown()
+        v.list("results", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(6.0, 5.0) }) { mut v =>
+                    v.text("meta", state.rows[i].meta, muted)
+                    v.text("line", state.rows[i].line, body)
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
+                _ => .Pass,
+            }
+        }
+        v.text("footer", footer(state), muted)
+    }
+}
+
+fn footer(state: State) -> str {
+    if state.query.trim().is_empty() { return "Type to search your Claude Code sessions." }
+    "${state.rows.len()} matches · ${state.files} sessions searched · ${millis(state.search_ns)} ms"
+}
+
+/// Nanoseconds as milliseconds with two decimals: 1234567 is "1.23".
+pub fn millis(ns: u64) -> str {
+    let hundredths = ns / 10000
+    let cents = hundredths % 100
+    "${hundredths / 100}.${if cents < 10 { "0" } else { "" }}$cents"
+}
+
+pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Started => cmds.focus(ui.key("root").child("q")),
+        .Typed { text } => {
+            state.query = text
+            state.stale = true
+        }
+        .Wheel { dy } => { let _ = state.list.scroll_by(dy) }
+        .Resized { height } => {
+            state.view_h = std.num.max(height - CHROME_H, ROW_H)
+            state.list.view = ui.engine.height_units(state.view_h)
         }
     }
 }
 
-fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    match move msg {
-        .Started => cmds.focus(ui.key("root").child("q")),
-        .Typed { text } => state.query = text,
+/// Runs the Terminal tool's search for what is in the box and times it.
+pub fn search_files(mut state: State)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
+    let started = std.perf.now_ns()
+    state.stale = false
+    let words = claude_search.lower_words([state.query.clone()])
+    state.rows.clear()
+    if !words.is_empty() {
+        let outcome = claude_search.search_in(state.claude_dir, claude_search.Options { words })
+        state.files = outcome.totals.files
+        for hit in outcome.kept {
+            let meta = ""
+            claude_search.push_meta(mut meta, hit)
+            state.rows.push(Row { meta, line: hit.line.clone() })
+        }
     }
+    state.list = list_of(state.rows.len(), state.view_h)
+    state.search_ns = std.perf.now_ns() - started
 }

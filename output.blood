@@ -76,11 +76,16 @@ fn shell_quote(path: str) -> str {
     if path.contains(" ") { "'$path'" } else { path.clone() }
 }
 
+/// When, where and who, on one line: "2026-12-30 14:05  demo  me".
+pub fn push_meta(mut out: str, hit: Hit) needs { std.sys.Clock } {
+    std.time.push_civil(mut out, local_time(hit.when_ms), "%F %H:%M")
+    out.push("  ${repo_name(hit.cwd)}  ${who_label(hit)}")
+}
+
 /// Three lines per hit: when/where/who, the matching line, how to resume.
 pub fn push_hit(mut out: str, hit: Hit) needs { std.sys.Clock } {
-    std.time.push_civil(mut out, local_time(hit.when_ms), "%F %H:%M")
-    out.push("  ${repo_name(hit.cwd)}  ${who_label(hit)}\n")
-    out.push("    ${hit.line}\n")
+    push_meta(mut out, hit)
+    out.push("\n    ${hit.line}\n")
     out.push("    ${resume_line(hit)}\n\n")
 }
 

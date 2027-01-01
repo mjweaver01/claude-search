@@ -1,7 +1,7 @@
 namespace claude_search
 
-// The whole run, top to bottom: read options, find files, search them in
-// parallel, add history, sort, filter, print.
+// The whole run, top to bottom: read options, then `search` finds files,
+// searches them in parallel, adds history, sorts and filters, then print.
 
 /// The layers this program is allowed to use: files, environment, stdout,
 /// the clock (for local dates), threads, and libc for mmap. No network layer
@@ -27,7 +27,27 @@ fn run(options: Options) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
     fails { std.sys.IoError }
 {
-    let claude_dir = std.path.join(std.sys.Env.var("HOME") ?? "/", ".claude")
+    let outcome = search(options)
+    std.sys.Stdio.write_out(render(outcome.kept, options.limit, outcome.totals))?
+    if outcome.kept.is_empty() { 1 } else { 0 }
+}
+
+/// What one search found: the hits to show, newest first, and the numbers
+/// for the last line.
+pub struct Outcome { kept: Vec<Hit>, totals: Totals }
+
+/// One whole search of the files under ~/.claude.
+pub fn search(options: Options) -> Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
+    search_in(claude_home(), options)
+}
+
+/// One whole search of the files under `claude_dir`. The Terminal tool prints
+/// the outcome; the window's tests compare their own search against it.
+pub fn search_in(claude_dir: str, options: Options) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
     let job = Job.new(options)
     let slices = session_slices(std.path.join(claude_dir, "projects"), options.subagents)
     let found = std.tasks.par_map_dynamic(slices, 1) { slice => search_slice(slice, job) }
@@ -36,12 +56,16 @@ fn run(options: Options) -> u8
     sort_newest_first(mut hits)
     let kept = select(hits, options)
     let totals = count_totals(slices, found, kept.len())
-    std.sys.Stdio.write_out(render(kept, options.limit, totals))?
-    if kept.is_empty() { 1 } else { 0 }
+    Outcome { kept, totals }
+}
+
+/// The folder Claude Code keeps its sessions in: ~/.claude.
+pub fn claude_home() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/", ".claude")
 }
 
 /// The ids of sessions that still have a file, so they can be resumed.
-fn live_sessions(slices: Vec<Slice>) -> Set<str> {
+pub fn live_sessions(slices: Vec<Slice>) -> Set<str> {
     let live: Set<str> = Set.new()
     for slice in slices {
         if !slice.subagent { live.insert(slice.session.clone()) }
