@@ -34,7 +34,7 @@ pub struct Chart {
     /// One total for each series, and the size of the tallest bar.
     totals: Vec<u32> = [],
     tallest: u32 = 0,
-    /// True when the box is empty and the bars count every message.
+    /// True when no words are searched for: the bars count messages.
     everything: bool = true,
 }
 
@@ -47,6 +47,13 @@ struct Tally { name: str, count: u64 }
 /// the sessions are read, not on each key, so a repo keeps its colour and a
 /// bar keeps its place whatever is typed.
 pub fn Chart.over(corpus: Corpus) -> Chart {
+    Chart.keeping(corpus, [])
+}
+
+/// `Chart.over`, but the repos in `keep` stay coloured, in that order, as
+/// long as they still have messages. New sessions arriving must not repaint
+/// the chart, so only free colours go to the next busiest repos.
+pub fn Chart.keeping(corpus: Corpus, keep: [str]) -> Chart {
     let chart = Chart {}
     if corpus.messages.is_empty() { return chart }
     let repos: Vec<str> = [claude_search.repo_name(place) for place in corpus.places]
@@ -68,9 +75,18 @@ pub fn Chart.over(corpus: Corpus) -> Chart {
         if by_count is .Equal { tallies[a].name.cmp(tallies[b].name) } else { by_count }
     }
     let series: Vec<u8> = [REST.to_u8() for _ in 0..tallies.len()]
-    for rank in 0..std.num.min(order.len(), REST) {
-        series[order[rank]] = rank.to_u8()
-        chart.names.push(tallies[order[rank]].name.clone())
+    for name in keep {
+        if known.get_view(name) is .Some(at) && chart.names.len() < REST {
+            series[at] = chart.names.len().to_u8()
+            chart.names.push(name.clone())
+        }
+    }
+    for at in order {
+        if chart.names.len() == REST { break }
+        if series[at].to_u64() == REST {
+            series[at] = chart.names.len().to_u8()
+            chart.names.push(tallies[at].name.clone())
+        }
     }
     chart.series_of = [series[at] for at in tally_of]
 
@@ -82,20 +98,30 @@ pub fn Chart.over(corpus: Corpus) -> Chart {
         if (days + step - 1) / step <= MAX_BARS { break }
     }
     chart.bars = std.num.min((days + chart.step_days - 1) / chart.step_days, MAX_BARS).to_u64()
-    chart.count(corpus, [], true)
+    chart.count(corpus, [], .Everything)
     chart
 }
 
-/// Counts again: every message when `everything`, else the results in `hits`.
-/// This runs on each key. It is one pass and adds numbers only.
-pub fn Chart.count(mut chart: Chart, corpus: Corpus, hits: [Match], everything: bool) {
-    chart.everything = everything
+/// What the chart counts.
+@derive(Copy, Eq, Show)
+pub enum Counting {
+    /// Every message there is: the box is empty.
+    Everything,
+    /// The results, which are whole messages: filters and no words.
+    Messages,
+    /// The results, which are matches of the words.
+    Matches,
+}
+
+/// Counts again. This runs on each key. It is one pass and adds numbers only.
+pub fn Chart.count(mut chart: Chart, corpus: Corpus, hits: [Match], what: Counting) {
+    chart.everything = !(what is .Matches)
     chart.counts = [0 for _ in 0..chart.bars * SERIES]
     chart.first = [NO_RESULT for _ in 0..chart.bars]
     chart.totals = [0 for _ in 0..SERIES]
     chart.tallest = 0
     if chart.bars == 0 { return }
-    if everything {
+    if what is .Everything {
         for message in corpus.messages { chart.add(message) }
     } else {
         for i in 0..hits.len() {
@@ -181,7 +207,7 @@ pub fn counted(count: u64, everything: bool) -> str {
     if count == 1 { "1 $noun" } else if everything { "$count messages" } else { "$count matches" }
 }
 
-fn day_of(local_ms: i64) -> i64 {
+pub fn day_of(local_ms: i64) -> i64 {
     // Rounds down for times before 1970 too.
     if local_ms >= 0 { local_ms / DAY_MS } else { (local_ms - DAY_MS + 1) / DAY_MS }
 }

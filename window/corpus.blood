@@ -4,8 +4,8 @@ namespace claude_search.window
 // files once, keeps what I typed and what Claude wrote, and closes every
 // file. `Corpus.search` then looks through that text on each key.
 
-/// Reading continues in steps of this many bytes when a slice ends mid-line.
-const TAIL_STEP: u64 = 1048576
+/// Files are read this many bytes at a time.
+const CHUNK: u64 = 262144
 
 /// One run of text in `Corpus.text`: who wrote it, where it is, and which
 /// message it belongs to.
@@ -55,6 +55,11 @@ pub struct Part {
     modified_ns: i64 = 0,
     bad_lines: u64 = 0,
     unread_files: u64 = 0,
+    /// Which entry of `Library.files` this came from.
+    file: u32 = 0,
+    /// Where in the file the reading stopped: the start of the first line
+    /// not kept.
+    done: u64 = 0,
 }
 
 /// One message inside a `Part`. `place` and `session` index the part's lists.
@@ -68,64 +73,266 @@ pub struct Span { who: claude_search.Who, from: u64, to: u64 }
 @derive(Copy)
 struct Ref { when_ms: i64, modified_ns: i64, part: u32, note: u32 }
 
-/// Reads every session under `claude_dir` into memory. `times` lists the
+/// Reads every session under `claude_dir` into memory. `times` reads the
 /// files that many times over and keeps every copy, to stand in for a bigger
-/// history when timing; the window passes 1.
+/// history when timing; the window uses a `Library` directly.
 pub fn load(claude_dir: str, times: u64) -> Corpus
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
-    let slices = claude_search.session_slices(std.path.join(claude_dir, "projects"), false)
-    let work: Vec<claude_search.Slice> = []
+    let library = Library.new(claude_dir)
+    let _ = library.refresh()
+    if times == 1 { return library.corpus() }
+    let parts: Vec<Part> = []
     for _ in 0..times {
-        for slice in slices { work.push(slice.clone()) }
+        let again = Library.new(claude_dir)
+        let _ = again.refresh()
+        parts.append_move(std.mem.take(mut again.parts))
+    }
+    let corpus = merge(parts, false)
+    corpus.files = library.files.len()
+    corpus.bytes = library.bytes()
+    corpus
+}
+
+/// One session file as it was when last read.
+pub struct Known {
+    path: str,
+    len: u64,
+    modified_ns: i64,
+    /// Where the next read starts: just after the last whole line read.
+    done: u64,
+}
+
+/// What has been read so far, kept so that a later look reads only what is
+/// new. `parts` holds what each read kept: the old prompts from history
+/// first, then the session files in no special order. `corpus` sorts them
+/// into one `Corpus` when asked.
+pub struct Library {
+    claude_dir: str,
+    files: Vec<Known> = [],
+    parts: Vec<Part>,
+    history_len: u64 = 0,
+    history_ns: i64 = 0,
+}
+
+pub fn Library.new(claude_dir: str) -> Library {
+    Library { claude_dir: claude_dir.clone(), parts: [no_history()] }
+}
+
+/// The history part before history is read. `file` is a number no session
+/// file has.
+fn no_history() -> Part {
+    Part { source: .History, file: std.u32.MAX }
+}
+
+/// How many bytes of session files have been read.
+pub fn Library.bytes(library: Library) -> u64 {
+    let sum: u64 = 0
+    for known in library.files { sum += known.len }
+    sum
+}
+
+/// Everything read so far as one corpus, newest message first.
+pub fn Library.corpus(library: Library) -> Corpus needs { std.sys.Clock } {
+    let corpus = merge(library.parts, true)
+    corpus.files = library.files.len()
+    corpus.bytes = library.bytes()
+    corpus
+}
+
+/// Looks at the session files and reads what is new: whole new files, and
+/// the added end of files that grew. Returns true when anything changed.
+///
+/// A file that went away, shrank, or changed without growing cannot be
+/// patched, so then everything is read again from the start.
+pub fn Library.refresh(mut library: Library) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let slices = claude_search.session_slices(std.path.join(library.claude_dir, "projects"), false)
+    let now = files_of(slices)
+    if !library.still_fits(now) {
+        library.files.clear()
+        library.parts.truncate(1)
+    }
+    // The work: every slice of a new file, and one slice for what was added
+    // to a known file. `owner` says which entry of `files` each belongs to.
+    let work: Vec<claude_search.Slice> = []
+    let owner: Vec<u32> = []
+    let index: Map<str, u64> = Map.new()
+    for i in 0..library.files.len() { index.insert(library.files[i].path.clone(), i) }
+    for file in now {
+        if index.get_view(file.path) is .Some(at) {
+            let known = library.files[at]
+            if file.len == known.len && file.modified_ns == known.modified_ns { continue }
+            if file.len > known.done {
+                work.push(claude_search.Slice { path: file.path.clone(), session: session_of(slices, file.path), subagent: false, modified_ns: file.modified_ns, from: known.done, to: file.len })
+                owner.push(at.to_u32())
+            }
+            library.files[at].len = file.len
+            library.files[at].modified_ns = file.modified_ns
+            // Ties between files go to the one written last, so the parts
+            // read earlier from this file move up with it.
+            for p in 0..library.parts.len() {
+                if library.parts[p].file.to_u64() == at { library.parts[p].modified_ns = file.modified_ns }
+            }
+        } else {
+            let at = library.files.len()
+            library.files.push(Known { path: file.path.clone(), len: file.len, modified_ns: file.modified_ns, done: 0 })
+            for slice in slices {
+                if slice.path == file.path {
+                    work.push(slice.clone())
+                    owner.push(at.to_u32())
+                }
+            }
+        }
     }
     let parts = std.tasks.par_map_dynamic(work, 1) { slice => read_slice(slice) }
-    let live = claude_search.live_sessions(slices)
-    for _ in 0..times { parts.push(read_history(std.path.join(claude_dir, "history.jsonl"), live)) }
-    let corpus = merge(parts, times == 1)
-    for slice in slices {
-        if slice.from == 0 { corpus.files += 1 }
-        corpus.bytes += slice.to - slice.from
+    for i in 0..work.len() {
+        let at = owner[i].to_u64()
+        // The slice that reaches the end of the file says where to go on.
+        if work[i].to == library.files[at].len { library.files[at].done = parts[i].done }
+        parts[i].file = owner[i]
     }
-    corpus
+    let changed = !work.is_empty() || library.history_changed()
+    library.parts.append_move(move parts)
+    // Which old prompts are shown depends on which sessions still have a
+    // file, so history is read again whenever anything changed.
+    if changed { library.read_history(claude_search.live_sessions(slices)) }
+    changed
+}
+
+/// One file in a listing of the session folder.
+struct Listed { path: str, len: u64, modified_ns: i64 }
+
+/// The files behind a list of slices, each once, with its full length.
+fn files_of(slices: Vec<claude_search.Slice>) -> Vec<Listed> {
+    let files: Vec<Listed> = []
+    for slice in slices {
+        if slice.from == 0 { files.push(Listed { path: slice.path.clone(), len: slice.to, modified_ns: slice.modified_ns }) }
+        else if !files.is_empty() && files[files.len() - 1].path == slice.path { files[files.len() - 1].len = slice.to }
+    }
+    files
+}
+
+fn session_of(slices: Vec<claude_search.Slice>, path: str) -> str {
+    for slice in slices {
+        if slice.path == path { return slice.session.clone() }
+    }
+    ""
+}
+
+/// True when every file read before is still there and has only grown.
+fn Library.still_fits(library: Library, now: Vec<Listed>) -> bool {
+    let sizes: Map<str, u64> = Map.new()
+    let stamps: Map<str, i64> = Map.new()
+    for file in now {
+        sizes.insert(file.path.clone(), file.len)
+        stamps.insert(file.path.clone(), file.modified_ns)
+    }
+    for known in library.files {
+        let .Some(len) = sizes.get_view(known.path) else { return false }
+        if len < known.len { return false }
+        if len == known.len && (stamps.get_view(known.path) ?? 0) != known.modified_ns { return false }
+    }
+    true
+}
+
+fn Library.history_path(library: Library) -> str {
+    std.path.join(library.claude_dir, "history.jsonl")
+}
+
+fn Library.history_changed(library: Library) -> bool needs { std.sys.Fs } {
+    let (len, ns) = stamp_of(library.history_path())
+    len != library.history_len || ns != library.history_ns
+}
+
+fn Library.read_history(mut library: Library, live: Set<str>) needs { std.sys.Fs } {
+    let (len, ns) = stamp_of(library.history_path())
+    library.history_len = len
+    library.history_ns = ns
+    library.parts[0] = read_history(library.history_path(), live)
+    library.parts[0].file = std.u32.MAX
+}
+
+/// A file's length and when it was last written, or zeros when it is gone.
+fn stamp_of(path: str) -> (u64, i64) needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return (0, 0) }
+    (stat.len, stat.modified.ns)
 }
 
 /// Reads one slice. A file that cannot be read is counted, not fatal.
 pub fn read_slice(slice: claude_search.Slice) -> Part needs { std.sys.Fs } {
     let part = read_slice_lines(slice) catch {
-        std.sys.IoError { .. } => Part { unread_files: if slice.from == 0 { 1 } else { 0 } },
+        std.sys.IoError { .. } => Part { unread_files: if slice.from == 0 { 1 } else { 0 }, done: slice.from },
     }
     part.sessions.push(slice.session.clone())
     part.modified_ns = slice.modified_ns
     part
 }
 
-/// Opens the file, copies the slice's lines out of it, and closes it again.
-/// Nothing stays open or mapped while Claude Code goes on writing the file.
+/// Opens the file, reads the slice's lines a chunk at a time, and closes it
+/// again. Nothing stays open or mapped while Claude Code goes on writing the
+/// file, and no more than one chunk and one line are in memory at once.
+///
+/// A line belongs to the slice it starts in, and is read to its end even
+/// past `slice.to`. A last line with no newline yet is still being written:
+/// it is left for the next read, and `Part.done` says where it starts.
 fn read_slice_lines(slice: claude_search.Slice) -> Part needs { std.sys.Fs } fails { std.sys.IoError } {
     let len = std.sys.Fs.lstat(slice.path)?.len
     let fd = std.sys.Fs.open(slice.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    // One byte early, to see whether the slice starts at the start of a line.
-    let from = if slice.from > 0 { slice.from - 1 } else { 0 }
-    let to = std.num.min(slice.to, len)
-    let data: Vec<u8> = if from < to { std.sys.Fs.read_exact_at(fd, from, to - from)? } else { [] }
-    // A line that starts in the slice is read to its end, even past `to`.
-    let end = to
-    while end < len && !ends_with_newline(data) {
-        let more = std.sys.Fs.read_exact_at(fd, end, std.num.min(TAIL_STEP, len - end))?
-        end += more.len()
-        more.truncate(std.num.min(std.bytes.find_byte(more, 0, more.len(), '\n') + 1, more.len()))
-        data.append_move(move more)
-    }
+    let reader = LineReader { skipping: slice.from > 0, line_start: slice.from, to: std.num.min(slice.to, len) }
     let part = Part {}
-    let start = if slice.from == 0 { 0 } else { claude_search.first_line_start(data, 1) }
-    keep_lines(data, start, mut part)
+    // One byte early, to see whether the slice starts at the start of a line.
+    let at = if slice.from > 0 { slice.from - 1 } else { 0 }
+    while !reader.finished && at < len {
+        let chunk = std.sys.Fs.read_exact_at(fd, at, std.num.min(CHUNK, len - at))?
+        reader.feed(chunk, at, mut part)
+        at += chunk.len()
+    }
+    part.done = reader.line_start
     part
 }
 
-fn ends_with_newline(data: [u8]) -> bool {
-    !data.is_empty() && data[data.len() - 1] == '\n'
+/// Cuts a run of chunks into lines. `pending` holds the start of a line
+/// whose end is in a later chunk.
+pub struct LineReader {
+    /// True until the first newline, when the slice starts mid-file: the
+    /// line before it belongs to the slice before.
+    skipping: bool,
+    /// Where in the file the line now being read starts.
+    line_start: u64,
+    /// Lines that start at or after this belong to the next slice.
+    to: u64,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    finished: bool = false,
+}
+
+/// Takes the next chunk, which starts at byte `at` of the file, and keeps
+/// every line that ends in it.
+pub fn LineReader.feed(mut reader: LineReader, chunk: [u8], at: u64, mut part: Part) {
+    let want = claude_search.Want { me: true, claude: true, tools: false }
+    let p: u64 = 0
+    while p < chunk.len() {
+        let end = std.bytes.find_byte(chunk, p, chunk.len(), '\n')
+        if end == chunk.len() {
+            if !reader.skipping { reader.pending.push_bytes(chunk[p..end]) }
+            return
+        }
+        if reader.skipping {
+            reader.skipping = false
+        } else if reader.pending.len() == 0 {
+            keep_line(chunk[p..end], want, mut part)
+        } else {
+            reader.pending.push_bytes(chunk[p..end])
+            keep_line(reader.pending.view_of(), want, mut part)
+            reader.pending.clear()
+        }
+        p = end + 1
+        reader.line_start = at + p
+        if reader.line_start >= reader.to {
+            reader.finished = true
+            return
+        }
+    }
 }
 
 /// Walks the lines of `data` from `start` and keeps the messages in `part`.
@@ -309,9 +516,10 @@ fn zone_ms(mut zones: Map<i64, i64>, when_ms: i64) -> i64 needs { std.sys.Clock 
 /// One pass over the text: look for the longest word, see which piece it
 /// landed in, check the other words inside that piece only, then jump to the
 /// next piece.
-pub fn Corpus.search(corpus: Corpus, words: [str], mut out: Vec<Match>) {
+pub fn Corpus.search(corpus: Corpus, words: [str], filter: Filter, mut out: Vec<Match>) {
     out.clear()
     if words.is_empty() { return }
+    let places = corpus.places_in(filter)
     let hay: [u8] = corpus.text
     let lead = longest(words)
     let word = words[lead]
@@ -329,13 +537,61 @@ pub fn Corpus.search(corpus: Corpus, words: [str], mut out: Vec<Match>) {
             at = found + 1
             continue
         }
-        if piece.message.to_u64() != last && has_others(hay, piece, words, lead) {
+        if piece.message.to_u64() != last && corpus.passes(filter, places, piece) && has_others(hay, piece, words, lead) {
             let first = if lead == 0 { found } else { claude_search.find_word(hay, piece.from, piece.to, words[0]) }
             out.push(Match { message: piece.message, piece: p.to_u32(), at: (first - piece.from).to_u32() })
             last = piece.message.to_u64()
         }
         at = piece.to
         p += 1
+    }
+}
+
+/// What narrows a search besides its words. These are the Terminal tool's
+/// `--me`, `--claude`, `--repo` and `--since`.
+@derive(Eq, Show)
+pub struct Filter {
+    /// Only what this speaker wrote, when set.
+    who: Option<claude_search.Who> = .None,
+    /// Only repos whose name has this in it, in lower case. Empty is any.
+    repo: str = "",
+    /// Only messages from this day on, counted from 1970 on my clock.
+    since: Option<i64> = .None,
+}
+
+pub fn Filter.any(filter: Filter) -> bool {
+    filter.who is .Some(_) || !filter.repo.is_empty() || filter.since is .Some(_)
+}
+
+/// For each entry of `places`, whether the repo filter lets it through.
+/// Worked out once for a search, not once for each message.
+fn Corpus.places_in(corpus: Corpus, filter: Filter) -> Vec<bool> {
+    [filter.repo.is_empty() || std.text.ascii_lower_str(claude_search.repo_name(place)).contains(filter.repo) for place in corpus.places]
+}
+
+fn Corpus.passes(corpus: Corpus, filter: Filter, places: Vec<bool>, piece: Piece) -> bool {
+    if filter.who is .Some(who) && !same_who(who, piece.who) { return false }
+    let message = corpus.messages[piece.message.to_u64()]
+    if !places[message.place.to_u64()] { return false }
+    if filter.since is .Some(day) && day_of(message.local_ms) < day { return false }
+    true
+}
+
+fn same_who(a: claude_search.Who, b: claude_search.Who) -> bool {
+    (a is .Me) == (b is .Me)
+}
+
+/// Every message the filter lets through, newest first, with no words to
+/// look for: the first piece that passes stands for the message.
+pub fn Corpus.browse(corpus: Corpus, filter: Filter, mut out: Vec<Match>) {
+    out.clear()
+    let places = corpus.places_in(filter)
+    let last: u64 = std.u64.MAX
+    for p in 0..corpus.pieces.len() {
+        let piece = corpus.pieces[p]
+        if piece.message.to_u64() == last || !corpus.passes(filter, places, piece) { continue }
+        out.push(Match { message: piece.message, piece: p.to_u32(), at: 0 })
+        last = piece.message.to_u64()
     }
 }
 

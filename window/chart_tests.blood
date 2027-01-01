@@ -33,8 +33,8 @@ fn bar_x(fake: Fake, bar: u64) -> f32 {
     12.0 + (bar.to_f32() + 0.5) * 1076.0 / fake.state.chart.bars.to_f32()
 }
 
-/// Halfway down the bars: padding, box, gap, legend line, gap.
-const BAR_Y: f32 = 101.0
+/// Halfway down the bars: padding, box, filters, legend line, and gaps.
+const BAR_Y: f32 = 131.0
 
 test "with an empty box the chart counts every message by day and repo" {
     let fake = Fake.open(week())
@@ -207,4 +207,23 @@ test "the chart of no sessions is empty and harmless" {
     search(mut state)
     assert state.chart.bars == 0 && chart_note(state) == ""
     assert selected_bar(state) == -1
+}
+
+test "a repo keeps its colour when new sessions change which repo is busiest" {
+    let fake = Fake.open(week())
+    assert fake.state.chart.names == ["apple", "berry", "cherry", "date"]
+    let sessions = week()
+    for i in 0..9 { sessions.push(said("g$i", "2026-12-30", "grape", "parser")) }
+    fake.arrive(sessions)
+    // grape is now the busiest, but every colour is taken: it is "other".
+    assert fake.state.chart.names == ["apple", "berry", "cherry", "date"]
+    assert fake.state.chart.totals == [4, 3, 2, 2, 12]
+    // Cmd+R starts over, and then the busiest repo comes first.
+    fake.send(.Loaded { took_ns: 1 })
+    assert fake.state.chart.names == ["grape", "apple", "berry", "cherry"]
+}
+
+test "a colour whose repo went away goes to the next busiest repo" {
+    let kept = Chart.keeping(corpus_of([said("a", "2026-12-30", "apple", "x"), said("b", "2026-12-30", "berry", "x"), said("c", "2026-12-30", "berry", "y")]), ["gone", "apple"])
+    assert kept.names == ["apple", "berry", "old"]
 }

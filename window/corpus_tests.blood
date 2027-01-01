@@ -48,12 +48,13 @@ fn compare(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.
     write_sessions(dir)?
     let corpus = load(dir, 1)
     assert corpus.files == 3
-    assert corpus.bad_lines == 1
+    // The half-written last line is not a bad line: it is left for the next read.
+    assert corpus.bad_lines == 0
     let found: Vec<Match> = []
     for query in QUERIES {
         let words = claude_search.lower_words([query.clone()])
         let terminal = claude_search.search_in(dir, claude_search.Options { words: words.clone() })
-        corpus.search(words, mut found)
+        corpus.search(words, Filter {}, mut found)
         assert found.len() == terminal.kept.len()
         for i in 0..found.len() {
             assert show(corpus.hit(found[i], words[0].len())) == show(terminal.kept[i])
@@ -76,7 +77,7 @@ fn check_shape(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fa
     assert corpus.pieces.len() == 7
     assert corpus.messages[0].when_ms > corpus.messages[1].when_ms
     let found: Vec<Match> = []
-    corpus.search(["json"], mut found)
+    corpus.search(["json"], Filter {}, mut found)
     assert found.len() == 3
     // The newest match is the second block of BLOCKS, not its first.
     assert corpus.piece_text(found[0].piece.to_u64()).starts_with("the parser")
@@ -99,4 +100,145 @@ test "a slice that starts or ends inside a line still keeps whole lines" {
     keep_lines(data, claude_search.first_line_start(data, 5), mut from_second)
     assert from_second.notes.len() == 2
     assert from_second.notes[0].uuid == "a-1"
+}
+
+/// The rest of HALF, once Claude Code has finished writing the line.
+const REST_OF_HALF: str = r#"shed"},"timestamp":"2026-12-31T11:00:00.000Z","cwd":"/tmp/demo"}"#
+const LATER: str = r#"{"type":"user","uuid":"u-7","timestamp":"2026-12-31T11:05:00.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"and the lexer too"}}"#
+
+fn count(library: Library, word: str) -> u64 needs { std.sys.Clock } {
+    let found: Vec<Match> = []
+    library.corpus().search([word.clone()], Filter {}, mut found)
+    found.len()
+}
+
+fn grow(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_sessions(dir)?
+    let library = Library.new(dir)
+    assert library.refresh()
+    assert library.files.len() == 3
+    let before = library.corpus().messages.len()
+    assert count(library, "crashed") == 0
+    // Nothing changed: the second look reads nothing.
+    assert !library.refresh()
+    assert library.parts.len() == 4
+
+    // Claude Code finishes the half-written line and writes one more, then
+    // starts another and stops half way.
+    let first = lines([ASK, TOOL, ANSWER, REMINDER])
+    first.push(HALF)
+    first.push(REST_OF_HALF)
+    first.push("\n")
+    first.push(LATER)
+    first.push("\n")
+    first.push(HALF)
+    std.sys.write_text(std.path.join(dir, "projects/-tmp-demo/s-1.jsonl"), first)?
+    assert library.refresh()
+    // Only the added end was read, as one more part.
+    assert library.parts.len() == 5
+    let corpus = library.corpus()
+    assert corpus.messages.len() == before + 2
+    assert corpus.bad_lines == 0
+    assert count(library, "crashed") == 1 && count(library, "lexer") == 1
+    // The finished line is whole, not its second half alone.
+    assert corpus.piece_text(0) == "and the lexer too"
+    assert corpus.piece_text(1) == "the parser crashed"
+    assert !library.refresh()
+
+    // A new session file is read whole, and nothing else is read again.
+    std.sys.write_text(std.path.join(dir, "projects/-tmp-other-repo/s-4.jsonl"), lines([LATER.replace("u-7", "u-8")]))?
+    assert library.refresh()
+    assert library.files.len() == 4 && library.parts.len() == 6
+    assert count(library, "lexer") == 2
+
+    // A file that shrank cannot be patched: everything is read again.
+    std.sys.write_text(std.path.join(dir, "projects/-tmp-demo/s-1.jsonl"), lines([ASK]))?
+    assert library.refresh()
+    assert library.parts.len() == 5
+    assert count(library, "crashed") == 0 && count(library, "lexer") == 1
+
+    // A session file that went away takes its messages with it, and its old
+    // prompt comes back from history.
+    std.sys.Fs.remove(std.path.join(dir, "projects/-tmp-other-repo/s-4.jsonl"))?
+    assert library.refresh()
+    assert library.files.len() == 3 && count(library, "lexer") == 0
+}
+
+test "a look reads only what was added, and a half-written line waits for its end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => grow(dir)? }?
+    }
+}
+
+/// Reads `data` as two slices that meet at `cut`, in chunks of `step` bytes,
+/// and returns the uuids kept, in order.
+fn read_in_chunks(data: [u8], cut: u64, step: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for half in 0..2 {
+        let from = if half == 0 { 0 } else { cut }
+        let to = if half == 0 { cut } else { data.len() }
+        if from >= to { continue }
+        let reader = LineReader { skipping: from > 0, line_start: from, to }
+        let part = Part {}
+        let at = if from > 0 { from - 1 } else { 0 }
+        while !reader.finished && at < data.len() {
+            let end = std.num.min(at + step, data.len())
+            reader.feed(data[at..end], at, mut part)
+            at = end
+        }
+        for note in part.notes { ids.push(note.uuid.clone()) }
+    }
+    ids
+}
+
+test "lines are kept once wherever the slices and chunks are cut" {
+    let data = lines([ASK, ANSWER, OTHER])
+    for step in [1u64, 7, 64, 100000] {
+        for cut in 0..data.len() + 1 {
+            assert read_in_chunks(data, cut, step) == ["u-1", "a-1", "u-5"]
+        }
+    }
+    // A last line with no newline is left alone, and `line_start` says where.
+    let unfinished = lines([ASK])
+    let whole = unfinished.len()
+    unfinished.push(HALF)
+    let reader = LineReader { skipping: false, line_start: 0, to: unfinished.len() }
+    let part = Part {}
+    reader.feed(unfinished, 0, mut part)
+    assert part.notes.len() == 1 && part.bad_lines == 0
+    assert reader.line_start == whole
+}
+
+fn compare_filters(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    write_sessions(dir)?
+    let corpus = load(dir, 1)
+    let found: Vec<Match> = []
+    let day = std.time.parse_date("2026-12-31") catch { std.Malformed { .. } => return }
+    let cases: Vec<(claude_search.Options, Filter)> = [
+        (claude_search.Options { words: [], only_me: true }, Filter { who: .Some(.Me) }),
+        (claude_search.Options { words: [], only_claude: true }, Filter { who: .Some(.Claude) }),
+        (claude_search.Options { words: [], repo: "other" }, Filter { repo: "other" }),
+        (claude_search.Options { words: [], repo: "dem" }, Filter { repo: "dem" }),
+        (claude_search.Options { words: [], since: .Some(day) }, Filter { since: .Some(std.time.days_from_civil(day)) }),
+        (claude_search.Options { words: [], only_me: true, repo: "demo", since: .Some(day) }, Filter { who: .Some(.Me), repo: "demo", since: .Some(std.time.days_from_civil(day)) }),
+    ]
+    for query in QUERIES {
+        let words = claude_search.lower_words([query.clone()])
+        for i in 0..cases.len() {
+            let options = cases[i].0.clone()
+            options.words = words.clone()
+            let terminal = claude_search.search_in(dir, options)
+            corpus.search(words, cases[i].1, mut found)
+            assert found.len() == terminal.kept.len()
+            for k in 0..found.len() {
+                assert show(corpus.hit(found[k], words[0].len())) == show(terminal.kept[k])
+            }
+        }
+    }
+}
+
+test "the filters give what the Terminal tool's switches give" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.os.Libc } {
+        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => compare_filters(dir)? }?
+    }
 }
