@@ -4,7 +4,7 @@ Search your past [Claude Code](https://code.claude.com/docs) sessions on a Mac. 
 
 It comes in two forms that search the same text:
 
-- **A Mac window** that searches as you type, with a chart of matches over time.
+- **A Mac window** that searches as you type, with filters, a chart of matches over time, and new sessions showing up by themselves.
 - **A Terminal tool**, `claude-search WORDS`, with switches for repo, date and speaker.
 
 Everything stays on your Mac. Neither program uses the network.
@@ -50,16 +50,37 @@ Type to search. Every word must match, in any order and any case.
 | typing | searches again on every key |
 | Up, Down, Page Up, Page Down | move the selection; the cursor stays in the box |
 | Return | copies `cd … && claude --resume …` for the selected result and shows "Copied" |
-| Cmd+R | reads the sessions again |
+| Cmd+R | reads every session again from the start |
 | Cmd+D | switches between light and dark |
 | Escape | clears the box; closes the window when the box is empty |
 
 - **Results** are on the left, newest first: date, repo, who spoke, and the matching line. The whole message is on the right.
 - **The chart** shows matches over time, one bar per day or week, split by repo. With an empty box it shows every message. Point at a bar to read its dates and counts. Click a bar to jump to the newest result from that time.
 - **Return** copies the command and does not run it. Paste it into a terminal to resume the session.
-- **New sessions** appear after Cmd+R.
+- **New sessions** show up by themselves. The window looks every two seconds and reads only what was added. What you typed, the selected result and the scroll position stay where they were.
 
-The window searches what you typed, what Claude replied, and old prompts from `history.jsonl`. It does not search tool output and has no filters yet: the Terminal tool has both.
+The window searches what you typed, what Claude replied, and old prompts from `history.jsonl`. It does not search tool output: the Terminal tool's `--tools` does.
+
+### Filters
+
+Filters are words in the search box, so they work from the keyboard. The chips under the box write the same words when clicked.
+
+| In the box | Chip | Same as in Terminal |
+|---|---|---|
+| `by:me`, `by:claude` | Only me, Only Claude | `--me`, `--claude` |
+| `repo:NAME` | click a repo's name above the chart | `--repo NAME` |
+| `since:2026-12-01` | Last 7 days, Last 30 days | `--since 2026-12-01` |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/filters-dark.png">
+  <img alt="The window with repo:demo-blog and by:me in the search box: the Only me chip and the demo-blog legend entry are lit, and the chart shows only that repo." src="docs/filters-light.png">
+</picture>
+
+- Results, the chart and the counts all follow the filters.
+- Filters with no other words list every message they let through: `by:me since:2026-12-25` is everything you typed since Christmas.
+- Click a lit chip to take its filter out. "Clear filters" takes them all out and keeps your words. Escape clears the whole box.
+- A filter the window cannot read, such as `since:soon`, is ignored and named in the footer.
+- `repo:` is one word. For a repo with a space in its name, use the part before the space.
 
 ## The Terminal tool
 
@@ -123,7 +144,7 @@ Prompts you typed stay in `history.jsonl` after their session is deleted. Those 
 ## Build and test
 
 ```sh
-blood test                          # 78 tests, all on made-up sessions
+blood test                          # 103 tests, all on made-up sessions
 blood check && blood lint
 blood run claude_search.window.bench.main          # timings on your own sessions, numbers only
 blood run claude_search.window.shots.main -- OUT   # pictures of the window, made-up sessions
@@ -131,18 +152,20 @@ blood run claude_search.window.shots.main -- OUT   # pictures of the window, mad
 
 `workspace.blood` pins Blood 0.0.30 and lists two packages: this folder (the Terminal tool) and `window/`.
 
-On a real history of about 150 MB, the window reads everything in under 20 ms at start and draws new results in 1 to 3 ms after a key. See [the timings](docs/how-it-works.md#timings).
+On a real history of about 150 MB, the window reads everything in about 20 ms at start and draws new results in 1 to 3 ms after a key. See [the timings](docs/how-it-works.md#timings).
 
 ## How it works
 
-[docs/how-it-works.md](docs/how-it-works.md) walks through the code in reading order, for someone learning Blood: how one search runs, how the window keeps its state and handles messages, how the long list and the chart are drawn, and how it is tested without a screen.
+[docs/how-it-works.md](docs/how-it-works.md) walks through the code in reading order, for someone learning Blood: how one search runs, how the window keeps its state and handles messages, how the long list and the chart are drawn, how new sessions are picked up, how the filters work, and how it is tested without a screen.
 
 ## Limits
 
 - **Session format.** The rules for what counts as yours, Claude's, or injected text come from looking at Claude Code 2.1 session files. A new Claude Code version can add record types. The rules are all in `transcript.blood`.
 - **Case.** Case is ignored for ASCII letters only.
 - **Bad lines.** A line is counted as bad when it does not start with `{` and end with `}`, or when it has every search word but fails to parse. A broken line without the words is never parsed, so it is not counted.
-- **Memory.** The window holds about 200 MB after start on a 150 MB history, with a peak near 400 MB while reading. The text it keeps is under 1 MB: most of the rest is read buffers the allocator has not given back.
+- **Memory.** On a 150 MB history the window holds about 90 MB once it is idle, with a peak near 270 MB at start. Most of both is the `ui` package's own drawing memory: a window with no sessions at all peaks the same. See [Memory](docs/how-it-works.md#memory).
+- **Looking for new sessions** costs a listing of the session folders every two seconds: about 0.3 ms each time on that history, and no drawing unless something changed.
+- **Filter words are not searchable.** A word that starts with `by:`, `repo:` or `since:` is always read as a filter.
 - **The app is not signed for sharing.** `make-app.sh` builds it for the Mac it runs on. Build it on each Mac that uses it.
 - **Dark mode** is read from a preferences file. If macOS stops keeping the key there, the window opens light and Cmd+D still works.
 - **The chart** counts messages, not sessions, by your local date. The four coloured repos are the busiest overall, so a search that only matches small repos is all gray.
