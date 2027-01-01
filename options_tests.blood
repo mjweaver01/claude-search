@@ -1,0 +1,37 @@
+namespace claude_search
+
+test "words are lower-cased and switches are read" {
+    let options = parse_args(["Blood", "--tools", "PARSER", "--limit", "5"])?
+    assert options.words.len() == 2
+    assert options.words[0] == "blood"
+    assert options.words[1] == "parser"
+    assert options.tools
+    assert options.limit == 5
+    assert !options.subagents
+}
+
+test "the default searches me and claude but no tools" {
+    let want = parse_args(["word"])?.want()
+    assert want.me && want.claude && !want.tools
+}
+
+test "--me turns claude and tools off" {
+    let want = parse_args(["word", "--me", "--tools"])?.want()
+    assert want.me && !want.claude && !want.tools
+}
+
+test "--repo and --since take values" {
+    let options = parse_args(["word", "--repo", "Demo", "--since", "2026-12-01"])?
+    assert options.repo == "demo"
+    assert options.since.is_some()
+}
+
+test "bad command lines are refused" {
+    assert (try parse_args([])).is_err()
+    assert (try parse_args(["--tools"])).is_err()
+    assert (try parse_args(["word", "--nope"])).is_err()
+    assert (try parse_args(["word", "--limit"])).is_err()
+    assert (try parse_args(["word", "--limit", "many"])).is_err()
+    assert (try parse_args(["word", "--since", "yesterday"])).is_err()
+    assert (try parse_args(["word", "--me", "--claude"])).is_err()
+}

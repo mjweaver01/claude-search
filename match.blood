@@ -1,0 +1,106 @@
+namespace claude_search
+
+// Finding words in bytes, ignoring ASCII case, and cutting one line of
+// context around a match. Nothing here knows about JSON or files.
+
+/// Letters from most to least common in English. A later letter is rarer.
+const COMMON: str = " etaoinsrhldcumfpgwybvkxjqz"
+
+/// How many bytes of context to show before and after a match.
+const BEFORE: u64 = 40
+const AFTER: u64 = 70
+
+/// The offset of the first `word` in `hay[from..to]` ignoring ASCII case, or
+/// `to` when there is none. `word` must already be lower case.
+///
+/// `std.bytes.find` is exact, so this picks the word's rarest byte, lets
+/// `find_byte2` race to the next place that byte appears in either case, and
+/// only then compares the whole word.
+pub fn find_word(hay: [u8], from: u64, to: u64, word: str) -> u64
+    requires from <= to && to <= hay.len
+{
+    let size = word.len()
+    if size == 0 { return from }
+    if to - from < size { return to }
+    let pick = rarest_byte_at(word)
+    let lower = word.byte(pick)
+    let upper = std.text.ascii_upper(lower)
+    let stop = to - size + pick + 1
+    let at = from + pick
+    while at < stop {
+        at = std.bytes.find_byte2(hay, at, stop, lower, upper)
+        if at == stop { break }
+        let start = at - pick
+        if std.bytes.eq_ignore_ascii_case(hay, start, start + size, word) { return start }
+        at += 1
+    }
+    to
+}
+
+/// The index in `word` of the byte that should show up least often in text.
+pub fn rarest_byte_at(word: str) -> u64 {
+    let best: u64 = 0
+    let best_rank: u64 = 0
+    for i in 0..word.len() {
+        let rank = rarity(word.byte(i))
+        if rank > best_rank {
+            best = i
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// Position in `COMMON`; bytes that are not there count as rarest.
+fn rarity(byte: u8) -> u64 {
+    std.bytes.find_byte(COMMON, 0, COMMON.len(), byte) + 1
+}
+
+/// True when every word is somewhere in `hay[from..to]`.
+pub fn has_all_words(hay: [u8], from: u64, to: u64, words: [str]) -> bool
+    requires from <= to && to <= hay.len
+{
+    for word in words {
+        if find_word(hay, from, to, word) == to { return false }
+    }
+    true
+}
+
+/// Where the first word sits in `text` if all words are present.
+pub fn match_offset(text: str, words: [str]) -> Option<u64> {
+    if words.is_empty() || !has_all_words(text, 0, text.len(), words) { return .None }
+    .Some(find_word(text, 0, text.len(), words[0]))
+}
+
+/// Splits what the user typed into lower-case words.
+pub fn lower_words(args: [str]) -> Vec<str> {
+    let words: Vec<str> = []
+    for arg in args {
+        for word in arg.split(" ") {
+            if !word.is_empty() { words.push(std.text.ascii_lower_str(word)) }
+        }
+    }
+    words
+}
+
+/// The words that look the same inside a JSON string as outside it, so they
+/// can be looked for in a raw line before it is parsed. A word with a quote or
+/// a backslash is escaped in JSON and has to wait for the parsed text.
+pub fn raw_safe_words(words: [str]) -> Vec<str> {
+    [word.clone() for word in words if !word.contains("\"") && !word.contains("\\")]
+}
+
+/// One line of `text` around byte `at`, with control bytes turned to spaces
+/// so a match can never move the cursor or colour the terminal.
+pub fn snippet(text: str, at: u64, size: u64) -> str {
+    let from = text.floor_char_boundary(at - std.num.min(at, BEFORE))
+    let to = text.floor_char_boundary(std.num.min(text.len(), at + size + AFTER))
+    let line = std.bytes.Bytes.with_capacity(to - from + 8)
+    if from > 0 { line.push_str("…") }
+    for i in from..to {
+        let byte = text.byte(i)
+        line.push_byte(if byte < ' ' || byte == 127 { ' ' } else { byte })
+    }
+    if to < text.len() { line.push_str("…") }
+    line.to_str() ?? ""
+}

@@ -1,0 +1,242 @@
+namespace claude_search
+
+// Finding the session files under ~/.claude and searching them. Files are
+// mapped read-only and searched in slices so every CPU core gets some.
+
+/// Big files are searched in slices of this many bytes.
+const SLICE: u64 = 4194304
+
+/// One slice of one session file: the unit of parallel work.
+pub struct Slice {
+    path: str,
+    session: str,
+    subagent: bool,
+    modified_ns: i64,
+    from: u64,
+    to: u64,
+}
+
+/// What every worker needs to know about the search.
+pub struct Job { words: Vec<str>, raw_words: Vec<str>, want: Want }
+
+/// Where a hit came from.
+@derive(Copy, Eq)
+pub enum Source { Session, Subagent, History }
+
+/// One matching message.
+pub struct Hit {
+    when_ms: i64,
+    cwd: str,
+    who: Who,
+    source: Source,
+    line: str,
+    session: str,
+    uuid: str,
+    modified_ns: i64,
+}
+
+/// What one worker found in one slice.
+pub struct Found {
+    hits: Vec<Hit> = [],
+    bad_lines: u64 = 0,
+    unread_files: u64 = 0,
+}
+
+pub fn Job.new(options: Options) -> Job {
+    Job {
+        words: options.words.clone(),
+        raw_words: raw_safe_words(options.words),
+        want: options.want(),
+    }
+}
+
+/// Every slice of every session file under `root` (~/.claude/projects).
+pub fn session_slices(root: str, subagents: bool) -> Vec<Slice> needs { std.sys.Fs } {
+    let slices: Vec<Slice> = []
+    for project in entries_of(root) {
+        if !(project.kind is .Dir) { continue }
+        add_project(std.path.join(root, project.name), subagents, mut slices)
+    }
+    slices
+}
+
+/// A project folder holds `<session>.jsonl` files and `<session>/` folders.
+fn add_project(dir: str, subagents: bool, mut slices: Vec<Slice>) needs { std.sys.Fs } {
+    for entry in entries_of(dir) {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .File && entry.name.ends_with(".jsonl") {
+            add_file(path, session_id(entry.name), false, mut slices)
+        } else if entry.kind is .Dir && subagents {
+            add_subagents(path, entry.name, mut slices)
+        }
+    }
+}
+
+/// Subagent transcripts sit in `<session>/subagents/` and, for sessions run
+/// by remote control, in `<session>/remote-control/<id>/subagents/`.
+fn add_subagents(session_dir: str, session: str, mut slices: Vec<Slice>) needs { std.sys.Fs } {
+    add_jsonl_files(std.path.join(session_dir, "subagents"), session, mut slices)
+    let remote = std.path.join(session_dir, "remote-control")
+    for entry in entries_of(remote) {
+        if entry.kind is .Dir {
+            add_jsonl_files(std.path.join(std.path.join(remote, entry.name), "subagents"), session, mut slices)
+        }
+    }
+}
+
+fn add_jsonl_files(dir: str, session: str, mut slices: Vec<Slice>) needs { std.sys.Fs } {
+    for entry in entries_of(dir) {
+        if entry.kind is .File && entry.name.ends_with(".jsonl") {
+            add_file(std.path.join(dir, entry.name), session, true, mut slices)
+        }
+    }
+}
+
+/// Cuts one file into slices. A file that cannot be read adds nothing.
+fn add_file(path: str, session: str, subagent: bool, mut slices: Vec<Slice>) needs { std.sys.Fs } {
+    let .Some(stat) = (try std.sys.Fs.lstat(path)).ok() else { return }
+    let from: u64 = 0
+    while from < stat.len {
+        let to = std.num.min(from + SLICE, stat.len)
+        slices.push(Slice {
+            path: path.clone(),
+            session: session.clone(),
+            subagent,
+            modified_ns: stat.modified.ns,
+            from,
+            to,
+        })
+        from = to
+    }
+}
+
+/// A folder's entries, or none when it is missing or unreadable.
+fn entries_of(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    (try std.sys.Fs.list(dir)).ok() ?? []
+}
+
+/// "1234-abcd.jsonl" to "1234-abcd".
+pub fn session_id(file_name: str) -> str {
+    file_name[0..file_name.len() - ".jsonl".len()].clone()
+}
+
+/// Searches one slice. A file that cannot be mapped is counted, not fatal.
+pub fn search_slice(slice: Slice, job: Job) -> Found needs { std.os.Libc } {
+    search_mapped_slice(slice, job) catch {
+        std.os.Errno { .. } => Found { unread_files: if slice.from == 0 { 1 } else { 0 } },
+    }
+}
+
+/// Maps the slice's file, searches the slice, and unmaps it again.
+fn search_mapped_slice(slice: Slice, job: Job) -> Found needs { std.os.Libc } fails { std.os.Errno } {
+    let found = Found {}
+    let map = std.os.mmap_ro(slice.path)?
+    search_lines(map.view_of(), slice, job, mut found)
+    std.ReadMap.close(move map)?
+    found
+}
+
+/// Visits every line that starts inside the slice. A line that starts in the
+/// slice is read to its end, even when that is past `slice.to`.
+fn search_lines(data: [u8], slice: Slice, job: Job, mut found: Found) {
+    let stop = std.num.min(slice.to, data.len())
+    let at = first_line_start(data, std.num.min(slice.from, stop))
+    while at < stop {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        search_line(data[at..end], slice, job, mut found)
+        at = end + 1
+    }
+}
+
+/// The first line start at or after `from`. Offset 0 starts a line, and so
+/// does any byte that follows a newline.
+pub fn first_line_start(data: [u8], from: u64) -> u64 requires from <= data.len {
+    if from == 0 || data[from - 1] == '\n' { return from }
+    std.num.min(std.bytes.find_byte(data, from, data.len(), '\n') + 1, data.len())
+}
+
+/// The cheap checks come first: most lines never reach the JSON parser.
+fn search_line(line: [u8], slice: Slice, job: Job, mut found: Found) {
+    if line.is_empty() { return }
+    if !looks_whole(line) {
+        found.bad_lines += 1
+        return
+    }
+    if !has_all_words(line, 0, line.len(), job.raw_words) { return }
+    let parsed = try parse_line(line, job.want)
+    match move parsed {
+        .Ok(.Some(message)) => keep_match(message, slice, job, mut found),
+        .Ok(.None) => (),
+        .Err(_) => found.bad_lines += 1,
+    }
+}
+
+/// A whole line is one JSON object. A half-written one is cut off before `}`.
+pub fn looks_whole(line: [u8]) -> bool {
+    line[0] == '{' && line[line.len() - 1] == '}'
+}
+
+/// Adds one hit for the first piece of the message that has every word.
+fn keep_match(message: Message, slice: Slice, job: Job, mut found: Found) {
+    for piece in message.pieces {
+        let .Some(at) = match_offset(piece.text, job.words) else { continue }
+        found.hits.push(Hit {
+            when_ms: message.when_ms,
+            cwd: message.cwd.clone(),
+            who: piece.who,
+            source: if slice.subagent { .Subagent } else { .Session },
+            line: snippet(piece.text, at, job.words[0].len()),
+            session: slice.session.clone(),
+            uuid: message.uuid.clone(),
+            modified_ns: slice.modified_ns,
+        })
+        return
+    }
+}
+
+/// Searches ~/.claude/history.jsonl for prompts whose session file is gone.
+/// Prompts from sessions that still exist are found in the session itself.
+/// No history file means no history hits.
+pub fn search_history(path: str, job: Job, live: Set<str>) -> Found needs { std.os.Libc } {
+    if !job.want.me { return Found {} }
+    search_mapped_history(path, job, live) catch { std.os.Errno { .. } => Found {} }
+}
+
+fn search_mapped_history(path: str, job: Job, live: Set<str>) -> Found needs { std.os.Libc } fails { std.os.Errno } {
+    let found = Found {}
+    let map = std.os.mmap_ro(path)?
+    let data = map.view_of()
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        search_history_line(data[at..end], job, live, mut found)
+        at = end + 1
+    }
+    std.ReadMap.close(move map)?
+    found
+}
+
+fn search_history_line(line: [u8], job: Job, live: Set<str>, mut found: Found) {
+    if line.is_empty() { return }
+    if !looks_whole(line) {
+        found.bad_lines += 1
+        return
+    }
+    if !has_all_words(line, 0, line.len(), job.raw_words) { return }
+    let .Some(prompt) = (try parse_history_line(line)).ok() else {
+        found.bad_lines += 1
+        return
+    }
+    if live.contains(prompt.session) { return }
+    let .Some(at) = match_offset(prompt.text, job.words) else { return }
+    found.hits.push(Hit {
+        when_ms: prompt.when_ms,
+        cwd: prompt.project,
+        who: .Me,
+        source: .History,
+        line: snippet(prompt.text, at, job.words[0].len()),
+        session: prompt.session,
+        uuid: "",
+        modified_ns: 0,
+    })
+}

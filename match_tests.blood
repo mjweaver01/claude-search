@@ -1,0 +1,65 @@
+namespace claude_search
+
+test "find_word ignores case" {
+    let hay = "The Quick brown FOX"
+    assert find_word(hay, 0, hay.len(), "quick") == 4
+    assert find_word(hay, 0, hay.len(), "fox") == 16
+    assert find_word(hay, 0, hay.len(), "the") == 0
+}
+
+test "find_word says `to` when the word is missing" {
+    let hay = "abc abd"
+    assert find_word(hay, 0, hay.len(), "abe") == hay.len()
+    assert find_word(hay, 0, 2, "abc") == 2
+    assert find_word(hay, 0, hay.len(), "a much longer word") == hay.len()
+}
+
+test "find_word stays inside its range" {
+    let hay = "xx needle xx needle"
+    assert find_word(hay, 4, hay.len(), "needle") == 13
+    assert find_word(hay, 0, 8, "needle") == 8
+}
+
+test "find_word handles repeats and non-letters" {
+    let hay = "aaaab --tools 42"
+    assert find_word(hay, 0, hay.len(), "aab") == 2
+    assert find_word(hay, 0, hay.len(), "--tools") == 6
+    assert find_word(hay, 0, hay.len(), "42") == 14
+}
+
+test "the rarest byte is picked" {
+    assert rarest_byte_at("quiz") == 3
+    assert rarest_byte_at("tea") == 2
+    assert rarest_byte_at("a_b") == 1
+}
+
+test "every word must match" {
+    let words = lower_words(["Blood  PARSER"])
+    assert words.len() == 2
+    assert match_offset("a parser in blood", words) == Option.Some(12)
+    assert match_offset("a parser in rust", words) is .None
+    assert match_offset("anything", []) is .None
+}
+
+test "words with quotes are not looked for in raw lines" {
+    let words = lower_words(["say", "\"hi\""])
+    assert raw_safe_words(words).len() == 1
+}
+
+test "a snippet is one clean line" {
+    let text = "first line\nsecond\tline with the match in it\u{1b}[31m"
+    let line = snippet(text, 28, 5)
+    assert !line.contains("\n")
+    assert !line.contains("\t")
+    assert !line.contains("\u{1b}")
+    assert line.contains("match")
+}
+
+test "a snippet cuts long text on character boundaries" {
+    let text = "ééééééééééééééééééééééééééééééééééééééééé word ééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    let at = find_word(text, 0, text.len(), "word")
+    let line = snippet(text, at, 4)
+    assert line.starts_with("…")
+    assert line.ends_with("…")
+    assert line.contains(" word ")
+}

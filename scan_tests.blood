@@ -1,0 +1,135 @@
+namespace claude_search
+
+// Made-up session files, written to a temporary folder or kept in memory.
+
+const MINE: str = r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-30T10:00:00.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"please add a Parser"}}"#
+const REPLY: str = r#"{"type":"assistant","uuid":"a-1","timestamp":"2026-12-30T10:00:05.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"text","text":"The parser is done."}]}}"#
+const CALL: str = r#"{"type":"assistant","uuid":"a-2","timestamp":"2026-12-30T10:00:03.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"run parser"}}]}}"#
+const PROMPT_COPY: str = r#"{"type":"api-request-blob","message":{"role":"system","content":"You are a parser of system prompts"}}"#
+const HALF: str = r#"{"type":"user","uuid":"u-2","message":{"role":"user","content":"the parser cra"#
+
+fn job_for(words: [str], tools: bool) -> Job {
+    Job { words: lower_words(words), raw_words: lower_words(words), want: Want { me: true, claude: true, tools } }
+}
+
+fn slice_of(from: u64, to: u64) -> Slice {
+    Slice { path: "", session: "s-1", subagent: false, modified_ns: 0, from, to }
+}
+
+fn lines(parts: [str]) -> str {
+    let text = ""
+    for part in parts {
+        text.push(part)
+        text.push("\n")
+    }
+    text
+}
+
+fn search_text(data: str, job: Job) -> Found {
+    let found = Found {}
+    search_lines(data, slice_of(0, data.len()), job, mut found)
+    found
+}
+
+test "only my text and claude's text match by default" {
+    let found = search_text(lines([MINE, CALL, PROMPT_COPY, REPLY]), job_for(["parser"], false))
+    assert found.hits.len() == 2
+    assert found.hits[0].uuid == "u-1"
+    assert found.hits[1].uuid == "a-1"
+    assert found.bad_lines == 0
+}
+
+test "tool calls match with the tools switch" {
+    let found = search_text(lines([MINE, CALL, PROMPT_COPY, REPLY]), job_for(["parser"], true))
+    assert found.hits.len() == 3
+    assert found.hits[1].who == Who.ToolCall
+}
+
+test "every word has to be in the same message" {
+    assert search_text(lines([MINE, REPLY]), job_for(["parser", "done"], false)).hits.len() == 1
+    assert search_text(lines([MINE, REPLY]), job_for(["parser", "missing"], false)).hits.len() == 0
+}
+
+test "a half-written last line is counted and skipped" {
+    let data = lines([MINE])
+    data.push(HALF)
+    let found = search_text(data, job_for(["parser"], false))
+    assert found.hits.len() == 1
+    assert found.bad_lines == 1
+}
+
+test "a line that only looks whole is counted as bad" {
+    let found = search_text(lines([r#"{"type":"user","parser":}"#]), job_for(["parser"], false))
+    assert found.hits.len() == 0
+    assert found.bad_lines == 1
+}
+
+test "slices find each line once wherever the cut falls" {
+    let data = lines([MINE, CALL, REPLY, MINE, REPLY])
+    let job = job_for(["parser"], true)
+    for cut in 0..=data.len() {
+        let found = Found {}
+        search_lines(data, slice_of(0, cut), job, mut found)
+        search_lines(data, slice_of(cut, data.len()), job, mut found)
+        assert found.hits.len() == 5
+    }
+}
+
+test "first_line_start moves to the next line" {
+    let data = "ab\ncd\n"
+    assert first_line_start(data, 0) == 0
+    assert first_line_start(data, 1) == 3
+    assert first_line_start(data, 3) == 3
+    assert first_line_start(data, 4) == 6
+    assert first_line_start(data, 6) == 6
+}
+
+test "session ids come from file names" {
+    assert session_id("1234-abcd.jsonl") == "1234-abcd"
+}
+
+test "files are found, sliced and searched on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        std.r#test.with_temp_dir("claude-search-test") { dir => check_files_on_disk(dir)? }?
+    }
+}
+
+fn check_files_on_disk(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root = std.path.join(dir, "projects")
+    let project = std.path.join(root, "-tmp-demo")
+    std.sys.Fs.make_dir_all(std.path.join(project, "s-1/subagents"))?
+    std.sys.write_text(std.path.join(project, "s-1.jsonl"), lines([MINE, REPLY]))?
+    std.sys.write_text(std.path.join(project, "s-1/subagents/agent-x.jsonl"), lines([REPLY]))?
+    std.sys.write_text(std.path.join(project, "notes.txt"), "parser")?
+    let job = job_for(["parser"], false)
+    let plain = session_slices(root, false)
+    let with_agents = session_slices(root, true)
+    assert plain.len() == 1
+    assert plain[0].session == "s-1"
+    assert with_agents.len() == 2
+    assert search_slice(plain[0], job).hits.len() == 2
+    let agent_at = if with_agents[0].subagent { 0 } else { 1 }
+    let agent_hits = search_slice(with_agents[agent_at], job).hits
+    assert agent_hits.len() == 1
+    assert agent_hits[0].source == Source.Subagent
+    assert agent_hits[0].session == "s-1"
+}
+
+test "history gives only prompts whose session is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        std.r#test.with_temp_dir("claude-search-test") { dir => check_history(dir)? }?
+    }
+}
+
+fn check_history(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "history.jsonl")
+    let gone = r#"{"display":"write a parser","timestamp":1798639509000,"project":"/tmp/old","sessionId":"gone"}"#
+    let kept = r#"{"display":"test the parser","timestamp":1798639509001,"project":"/tmp/demo","sessionId":"s-1"}"#
+    std.sys.write_text(path, lines([gone, kept]))?
+    let live: Set<str> = Set.new()
+    live.insert("s-1")
+    let found = search_history(path, job_for(["parser"], false), live)
+    assert found.hits.len() == 1
+    assert found.hits[0].source == Source.History
+    assert found.hits[0].cwd == "/tmp/old"
+}

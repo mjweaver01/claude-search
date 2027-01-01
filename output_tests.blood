@@ -1,0 +1,86 @@
+namespace claude_search
+
+fn hit_at(when_ms: i64, uuid: str, session: str, modified_ns: i64) -> Hit {
+    Hit { when_ms, cwd: "/tmp/Demo", who: .Me, source: .Session, line: "x", session: session.clone(), uuid: uuid.clone(), modified_ns }
+}
+
+fn options_for(args: [str]) -> Options {
+    parse_args(args) ?? Options { words: [] }
+}
+
+test "newest comes first" {
+    let hits: Vec<Hit> = [hit_at(100, "a", "s", 0), hit_at(300, "b", "s", 0), hit_at(200, "c", "s", 0)]
+    sort_newest_first(mut hits)
+    assert hits[0].uuid == "b"
+    assert hits[1].uuid == "c"
+    assert hits[2].uuid == "a"
+}
+
+test "a branched copy is shown once, from the newest file" {
+    provide { std.sys.Clock.Fixed } {
+        let hits: Vec<Hit> = [hit_at(100, "same", "old-session", 1), hit_at(100, "same", "new-session", 2), hit_at(50, "other", "old-session", 1)]
+        sort_newest_first(mut hits)
+        let kept = select(hits, options_for(["word"]))
+        assert kept.len() == 2
+        assert kept[0].session == "new-session"
+        assert kept[1].uuid == "other"
+    }
+}
+
+test "history hits have no uuid and are all kept" {
+    provide { std.sys.Clock.Fixed } {
+        let hits: Vec<Hit> = [hit_at(2, "", "gone", 0), hit_at(1, "", "gone", 0)]
+        assert select(hits, options_for(["word"])).len() == 2
+    }
+}
+
+test "--repo matches part of the folder name, ignoring case" {
+    provide { std.sys.Clock.Fixed } {
+        let hits: Vec<Hit> = [hit_at(1, "a", "s", 0)]
+        assert select(hits, options_for(["word", "--repo", "dem"])).len() == 1
+        assert select(hits, options_for(["word", "--repo", "other"])).len() == 0
+    }
+}
+
+test "--since drops older messages" {
+    provide { std.sys.Clock.Fixed } {
+        let hits: Vec<Hit> = [hit_at(iso_to_ms("2026-12-30T12:00:00Z"), "a", "s", 0), hit_at(iso_to_ms("2026-12-10T12:00:00Z"), "b", "s", 0)]
+        assert select(hits, options_for(["word", "--since", "2026-12-20"])).len() == 1
+        assert select(hits, options_for(["word", "--since", "2026-12-01"])).len() == 2
+        assert select(hits, options_for(["word", "--since", "2027-01-01"])).len() == 0
+    }
+}
+
+test "the repo is the folder name" {
+    assert repo_name("/Users/me/Websites/demo") == "demo"
+    assert repo_name("/Users/me/Websites/demo/.claude/worktrees/fix-1") == "demo"
+    assert repo_name("") == "(unknown)"
+}
+
+test "megabytes have one decimal" {
+    assert megabytes(0) == "0.0"
+    assert megabytes(1500000) == "1.5"
+    assert megabytes(131858758) == "131.8"
+}
+
+test "a hit prints as three lines" {
+    provide { std.sys.Clock.Fixed } {
+        let out = ""
+        push_hit(mut out, hit_at(iso_to_ms("2026-12-30T12:00:00Z"), "a", "s-1", 0))
+        assert out.lines().len() == 4
+        assert out.contains("Demo  me\n")
+        assert out.contains("cd /tmp/Demo && claude --resume s-1\n")
+    }
+}
+
+test "a history hit says it cannot be resumed" {
+    provide { std.sys.Clock.Fixed } {
+        let hit = hit_at(1, "", "gone", 0)
+        hit.source = .History
+        let out = ""
+        push_hit(mut out, hit)
+        assert out.contains("me (history)")
+        assert out.contains("no session left to resume")
+        assert !out.contains("claude --resume")
+    }
+}

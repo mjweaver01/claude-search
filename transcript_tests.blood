@@ -1,0 +1,128 @@
+namespace claude_search
+
+// Made-up transcript lines. No real session text belongs in this file.
+
+const ALL: Want = Want { me: true, claude: true, tools: true }
+const TALK: Want = Want { me: true, claude: true, tools: false }
+
+fn sample_user(content: str) -> str {
+    let line = r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-30T14:05:09.000Z","cwd":"/tmp/demo","message":{"role":"user","content":"#
+    line.push(content)
+    line.push("}}")
+    line
+}
+
+fn sample_claude(content: str) -> str {
+    let line = r#"{"type":"assistant","uuid":"a-1","timestamp":"2026-12-30T14:05:10.000Z","cwd":"/tmp/demo","message":{"role":"assistant","content":"#
+    line.push(content)
+    line.push("}}")
+    line
+}
+
+fn pieces_of(line: str, want: Want) -> Vec<Piece> fails { std.json.Bad } {
+    match parse_line(line, want)? {
+        .Some(message) => message.pieces,
+        .None => [],
+    }
+}
+
+test "a typed string is mine" {
+    let message = parse_line(sample_user(r#""fix the parser""#), TALK)?
+    let .Some(found) = message else { fail std.NotFound {} }
+    assert found.uuid == "u-1"
+    assert found.cwd == "/tmp/demo"
+    assert found.when_ms == 1798639509000
+    assert found.pieces.len() == 1
+    assert found.pieces[0].who == Who.Me
+    assert found.pieces[0].text == "fix the parser"
+}
+
+test "text blocks are mine and images are skipped" {
+    let line = sample_user(r#"[{"type":"image","source":{"data":"AAAA"}},{"type":"text","text":"what is this"}]"#)
+    let pieces = pieces_of(line, ALL)?
+    assert pieces.len() == 1
+    assert pieces[0].text == "what is this"
+}
+
+test "injected user text is skipped" {
+    assert pieces_of(sample_user(r#""<system-reminder>be brief</system-reminder>""#), ALL)?.len() == 0
+    assert pieces_of(sample_user(r#"[{"type":"text","text":"<ide_opened_file>a.txt</ide_opened_file>"}]"#), ALL)?.len() == 0
+    assert pieces_of(sample_user(r#""<task-notification>done</task-notification>""#), ALL)?.len() == 0
+}
+
+test "a reminder inside my text is cut out" {
+    let pieces = pieces_of(sample_user(r#""before <system-reminder>hidden</system-reminder>after""#), TALK)?
+    assert pieces.len() == 1
+    assert pieces[0].text == "before after"
+}
+
+test "hidden records give nothing" {
+    let meta = r#"{"type":"user","uuid":"u-2","isMeta":true,"message":{"role":"user","content":"made by the harness"}}"#
+    let summary = r#"{"type":"user","uuid":"u-3","isCompactSummary":true,"message":{"role":"user","content":"summary"}}"#
+    let notice = r#"{"type":"user","uuid":"u-4","origin":{"kind":"task-notification"},"message":{"role":"user","content":"task done"}}"#
+    assert parse_line(meta, ALL)? is .None
+    assert parse_line(summary, ALL)? is .None
+    assert parse_line(notice, ALL)? is .None
+}
+
+test "a human origin is kept" {
+    let line = r#"{"type":"user","uuid":"u-5","origin":{"kind":"human"},"turnOrigin":"human","message":{"role":"user","content":"hello"}}"#
+    assert parse_line(line, TALK)? is .Some(_)
+}
+
+test "claude text is kept and thinking is skipped" {
+    let line = sample_claude(r#"[{"type":"thinking","thinking":"private"},{"type":"text","text":"Done."}]"#)
+    let pieces = pieces_of(line, ALL)?
+    assert pieces.len() == 1
+    assert pieces[0].who == Who.Claude
+    assert pieces[0].text == "Done."
+}
+
+test "tool calls and results need the tools switch" {
+    let call = sample_claude(r#"[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]"#)
+    let result = sample_user(r#"[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a.txt"},{"type":"image","source":{}}]}]"#)
+    assert pieces_of(call, TALK)?.len() == 0
+    assert pieces_of(result, TALK)?.len() == 0
+    let calls = pieces_of(call, ALL)?
+    assert calls.len() == 1
+    assert calls[0].who == Who.ToolCall
+    assert calls[0].text == r#"Bash {"command":"ls"}"#
+    let results = pieces_of(result, ALL)?
+    assert results.len() == 1
+    assert results[0].who == Who.ToolResult
+    assert results[0].text == "a.txt"
+}
+
+test "a string tool result is kept" {
+    let result = sample_user(r#"[{"type":"tool_result","tool_use_id":"t1","content":"plain output"}]"#)
+    assert pieces_of(result, ALL)?[0].text == "plain output"
+}
+
+test "system prompts and tool definitions are never searched" {
+    let blob = r#"{"type":"api-request-blob","message":{"role":"system","content":"You are a helpful tool"}}"#
+    let system = r#"{"type":"system","uuid":"s-1","content":"hook ran"}"#
+    let attachment = r#"{"type":"attachment","uuid":"x-1","attachment":{"type":"environment","content":"reminder"}}"#
+    assert parse_line(blob, ALL)? is .None
+    assert parse_line(system, ALL)? is .None
+    assert parse_line(attachment, ALL)? is .None
+}
+
+test "a half-written line fails" {
+    let cut = r#"{"type":"user","uuid":"u-9","message":{"role":"user","content":"hel"#
+    let outcome = try parse_line(cut, ALL)
+    assert outcome.is_err()
+}
+
+test "a history line becomes a prompt" {
+    let line = r#"{"display":"rename the module","pastedContents":{},"timestamp":1798639509000,"project":"/tmp/demo","sessionId":"s-1"}"#
+    let prompt = parse_history_line(line)?
+    assert prompt.text == "rename the module"
+    assert prompt.project == "/tmp/demo"
+    assert prompt.session == "s-1"
+    assert prompt.when_ms == 1798639509000
+}
+
+test "an unreadable time is zero" {
+    assert iso_to_ms("not a time") == 0
+    assert iso_to_ms("1970-01-01T00:00:01Z") == 1000
+}

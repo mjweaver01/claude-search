@@ -1,0 +1,99 @@
+namespace claude_search
+
+// Choosing which hits to show and turning them into text.
+
+/// The numbers for the last line of output.
+@derive(Copy)
+pub struct Totals { matches: u64, files: u64, bytes: u64, bad_lines: u64, unread_files: u64 }
+
+/// Newest message first. A branched session holds copies of the same message
+/// with the same time, so ties put the most recently written file first.
+pub fn sort_newest_first(mut hits: Vec<Hit>) {
+    hits.sort_by { (a: Hit, b: Hit) -> std.Ordering =>
+        let by_time = b.when_ms.cmp(a.when_ms)
+        if by_time is .Equal { b.modified_ns.cmp(a.modified_ns) } else { by_time }
+    }
+}
+
+/// Drops hits the filters rule out and copies of a message already seen.
+/// `hits` must be sorted, so the first copy of each uuid is the one kept.
+pub fn select(hits: Vec<Hit>, options: Options) -> Vec<Hit> needs { std.sys.Clock } {
+    let seen: Set<str> = Set.new()
+    let kept: Vec<Hit> = []
+    for hit in hits {
+        if !in_repo(hit, options.repo) || !on_or_after(hit, options.since) { continue }
+        if !hit.uuid.is_empty() && !seen.insert(hit.uuid.clone()) { continue }
+        kept.push(hit.clone())
+    }
+    kept
+}
+
+fn in_repo(hit: Hit, wanted: str) -> bool {
+    wanted.is_empty() || std.text.ascii_lower_str(repo_name(hit.cwd)).contains(wanted)
+}
+
+fn on_or_after(hit: Hit, since: Option<std.time.Date>) -> bool needs { std.sys.Clock } {
+    let .Some(date) = since else { return true }
+    local_time(hit.when_ms).date >= date
+}
+
+/// My clock's date and time for a moment, or UTC if the zone can't be read.
+fn local_time(when_ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: when_ms * 1000000 }
+    std.time.local(stamp) catch { std.sys.IoError { .. } => std.time.utc(stamp) }
+}
+
+/// The folder a session ran in: the last part of its path. A git worktree
+/// under `<repo>/.claude/worktrees/` counts as `<repo>`.
+pub fn repo_name(cwd: str) -> str {
+    let path = cwd[0..(cwd.find("/.claude/worktrees/") ?? cwd.len())].clone()
+    if path.is_empty() { return "(unknown)" }
+    std.path.file_name(path) ?? path
+}
+
+fn who_label(hit: Hit) -> str {
+    let who = match hit.who {
+        .Me => "me",
+        .Claude => "claude",
+        .ToolCall => "tool call",
+        .ToolResult => "tool result",
+    }
+    match hit.source {
+        .Session => who,
+        .Subagent => "$who (subagent)",
+        .History => "$who (history)",
+    }
+}
+
+/// How to get back into the session, or why that is not possible.
+fn resume_line(hit: Hit) -> str {
+    if hit.source is .History { return "no session left to resume (prompt kept in history only)" }
+    if hit.cwd.is_empty() { return "claude --resume ${hit.session}" }
+    "cd ${shell_quote(hit.cwd)} && claude --resume ${hit.session}"
+}
+
+fn shell_quote(path: str) -> str {
+    if path.contains(" ") { "'$path'" } else { path.clone() }
+}
+
+/// Three lines per hit: when/where/who, the matching line, how to resume.
+pub fn push_hit(mut out: str, hit: Hit) needs { std.sys.Clock } {
+    std.time.push_civil(mut out, local_time(hit.when_ms), "%F %H:%M")
+    out.push("  ${repo_name(hit.cwd)}  ${who_label(hit)}\n")
+    out.push("    ${hit.line}\n")
+    out.push("    ${resume_line(hit)}\n\n")
+}
+
+pub fn push_totals(mut out: str, shown: u64, totals: Totals) {
+    out.push("$shown of ${totals.matches} matches shown, newest first. ")
+    out.push("Searched ${totals.files} files, ${megabytes(totals.bytes)} MB, plus history. ")
+    out.push("Skipped ${totals.bad_lines} bad lines")
+    if totals.unread_files > 0 { out.push(" and ${totals.unread_files} unreadable files") }
+    out.push(".\n")
+}
+
+/// Bytes as megabytes with one decimal: 1500000 is "1.5".
+pub fn megabytes(bytes: u64) -> str {
+    let tenths = bytes / 100000
+    "${tenths / 10}.${tenths % 10}"
+}

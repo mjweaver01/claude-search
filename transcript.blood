@@ -1,0 +1,216 @@
+namespace claude_search
+
+// Everything that knows what a Claude Code transcript line looks like lives in
+// this file. The rest of the program only sees `Message`, `Piece` and `Prompt`.
+
+/// Who a piece of text came from.
+@derive(Copy, Eq, Show)
+pub enum Who { Me, Claude, ToolCall, ToolResult }
+
+/// Which kinds of text the caller wants back.
+@derive(Copy)
+pub struct Want { me: bool, claude: bool, tools: bool }
+
+/// One searchable run of text inside a message.
+pub struct Piece { who: Who, text: str }
+
+/// One transcript line, reduced to what search needs.
+pub struct Message { uuid: str, when_ms: i64, cwd: str, pieces: Vec<Piece> }
+
+/// One line of `~/.claude/history.jsonl`: a prompt I typed.
+pub struct Prompt { text: str, project: str, session: str, when_ms: i64 }
+
+/// The top-level fields of a line, read in one pass.
+priv struct Head { kind: str, uuid: str, when: str, cwd: str, hidden: bool }
+
+/// Text that Claude Code puts into a user message. I did not type it.
+const INJECTED: [str; 12] = [
+    "<system-reminder>",
+    "<ide_opened_file>",
+    "<ide_selection>",
+    "<task-notification>",
+    "<local-command-caveat>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<browser_instruction>",
+    "<user-prompt-submit-hook>",
+    "[Request interrupted",
+]
+
+const REMINDER_OPEN: str = "<system-reminder>"
+const REMINDER_CLOSE: str = "</system-reminder>"
+
+/// Reads one transcript line. `.None` means the line is fine but holds nothing
+/// to search (a system record, a hidden message, an API request copy).
+/// Fails `std.json.Bad` when the line is not whole JSON.
+pub fn parse_line(line: [u8], want: Want) -> Option<Message> fails { std.json.Bad } {
+    let head = read_head(line)?
+    if head.hidden { return .None }
+    let pieces: Vec<Piece> = []
+    if head.kind == "user" {
+        user_pieces(content_of(line)?, want, mut pieces)?
+    } else if head.kind == "assistant" {
+        assistant_pieces(content_of(line)?, want, mut pieces)?
+    }
+    if pieces.is_empty() { return .None }
+    .Some(Message { uuid: head.uuid, when_ms: iso_to_ms(head.when), cwd: head.cwd, pieces })
+}
+
+/// Reads one history line. History has only my prompts, so there is no `Want`.
+pub fn parse_history_line(line: [u8]) -> Prompt fails { std.json.Bad } {
+    let obj = std.json.Cursor.new(line)
+    Prompt {
+        text: obj.str_or("display", "")?,
+        project: obj.str_or("project", "")?,
+        session: obj.str_or("sessionId", "")?,
+        when_ms: obj.i64_or("timestamp", 0)?,
+    }
+}
+
+/// Walks the top-level keys once and keeps the few that matter.
+fn read_head(line: [u8]) -> Head fails { std.json.Bad } {
+    let head = Head { kind: "", uuid: "", when: "", cwd: "", hidden: false }
+    let obj = std.json.Cursor.new(line)
+    while true {
+        let .Some(field) = obj.next_field()? else { break }
+        if field.key_eq("type") {
+            head.kind = field.value.as_str()?
+        } else if field.key_eq("uuid") {
+            head.uuid = field.value.as_str()?
+        } else if field.key_eq("timestamp") {
+            head.when = text_or_empty(field.value)?
+        } else if field.key_eq("cwd") {
+            head.cwd = text_or_empty(field.value)?
+        } else if hides_message(field)? {
+            head.hidden = true
+        }
+    }
+    head
+}
+
+/// True when this field marks the message as not written by me or by Claude:
+/// harness notes, compaction summaries, task notifications, API error text.
+fn hides_message(field: std.json.Field) -> bool fails { std.json.Bad } {
+    if field.key_eq("isMeta") || field.key_eq("isCompactSummary") { return is_true(field.value)? }
+    if field.key_eq("isVisibleInTranscriptOnly") || field.key_eq("isApiErrorMessage") { return is_true(field.value)? }
+    if field.key_eq("turnOrigin") { return text_or_empty(field.value)? != "human" }
+    if field.key_eq("origin") { return !origin_is_human(field.value)? }
+    false
+}
+
+fn origin_is_human(origin: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(origin.kind()? is .Object) { return true }
+    origin.str_or("kind", "human")? == "human"
+}
+
+fn is_true(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    value.kind()? is .Bool && value.as_bool()?
+}
+
+fn text_or_empty(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    if value.kind()? is .Str { value.as_str()? } else { "" }
+}
+
+/// The cursor at `message.content`.
+fn content_of(line: [u8]) -> std.json.Cursor fails { std.json.Bad } {
+    std.json.Cursor.new(line).field("message")?.field("content")?
+}
+
+/// A user message is either one string or a list of blocks.
+fn user_pieces(content: std.json.Cursor, want: Want, mut out: Vec<Piece>) fails { std.json.Bad } {
+    if content.kind()? is .Str {
+        if want.me { push_typed(content.as_str()?, mut out) }
+        return
+    }
+    let blocks = content
+    while true {
+        let .Some(block) = blocks.next_elem()? else { break }
+        let kind = block.str_or("type", "")?
+        if kind == "text" && want.me {
+            push_typed(block.str_or("text", "")?, mut out)
+        } else if kind == "tool_result" && want.tools {
+            result_pieces(block.field("content")?, mut out)?
+        }
+    }
+}
+
+/// Claude's message is a list of blocks. Thinking blocks are not searched.
+fn assistant_pieces(content: std.json.Cursor, want: Want, mut out: Vec<Piece>) fails { std.json.Bad } {
+    let blocks = content
+    while true {
+        let .Some(block) = blocks.next_elem()? else { break }
+        let kind = block.str_or("type", "")?
+        if kind == "text" && want.claude {
+            push_piece(.Claude, block.str_or("text", "")?, mut out)
+        } else if kind == "tool_use" && want.tools {
+            push_piece(.ToolCall, tool_call_text(block)?, mut out)
+        }
+    }
+}
+
+/// A tool call as one line: the tool's name, then its input as raw JSON.
+fn tool_call_text(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = block.str_or("name", "")?
+    text.push(" ")
+    text.push(std.text.from_utf8_lossy(block.field("input")?.raw()?))
+    text
+}
+
+/// A tool result is a string, or a list of parts. Only text parts are kept,
+/// so images never reach the search.
+fn result_pieces(content: std.json.Cursor, mut out: Vec<Piece>) fails { std.json.Bad } {
+    if content.kind()? is .Str {
+        push_piece(.ToolResult, content.as_str()?, mut out)
+        return
+    }
+    if !(content.kind()? is .Array) { return }
+    let parts = content
+    while true {
+        let .Some(part) = parts.next_elem()? else { break }
+        if part.str_or("type", "")? == "text" {
+            push_piece(.ToolResult, part.str_or("text", "")?, mut out)
+        }
+    }
+}
+
+/// Keeps text I typed and drops text the harness injected for me.
+fn push_typed(move text: str, mut out: Vec<Piece>) {
+    if is_injected(text) { return }
+    push_piece(.Me, strip_reminders(text), mut out)
+}
+
+fn push_piece(who: Who, move text: str, mut out: Vec<Piece>) {
+    if !text.trim().is_empty() { out.push(Piece { who, text }) }
+}
+
+/// True when the text opens with one of the `INJECTED` markers.
+pub fn is_injected(text: str) -> bool {
+    let body = text.trim()
+    for marker in INJECTED {
+        if body.starts_with(marker) { return true }
+    }
+    false
+}
+
+/// Cuts every `<system-reminder>...</system-reminder>` span out of `text`.
+pub fn strip_reminders(text: str) -> str {
+    if !text.contains(REMINDER_OPEN) { return text.clone() }
+    let kept = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from(REMINDER_OPEN, at) ?? text.len()
+        kept.push(text[at..open])
+        if open == text.len() { break }
+        let close = text.find_from(REMINDER_CLOSE, open) ?? text.len()
+        at = std.num.min(close + REMINDER_CLOSE.len(), text.len())
+    }
+    kept
+}
+
+/// "2026-12-30T14:05:09.123Z" to milliseconds since 1970, or 0 if unreadable.
+pub fn iso_to_ms(when: str) -> i64 {
+    let stamp = std.time.parse_rfc3339(when) ?? std.time.Timestamp { ns: 0 }
+    stamp.ns / 1000000
+}
