@@ -1,6 +1,9 @@
 # claude-search
 
-Search past Claude Code sessions from Terminal. Written in [Blood](https://github.com/anomalyco/blood) 0.0.30.
+Search past Claude Code sessions from Terminal, or in a Mac window. Written in [Blood](https://github.com/anomalyco/blood) 0.0.30.
+
+- Terminal: `./claude-search WORDS`, described first below.
+- Window: `./make-app.sh`, then double-click `Claude Search.app` in this folder. See [The window](#the-window).
 
 ```sh
 ./claude-search parser json            # every word must match, any case
@@ -36,12 +39,13 @@ The program reads `~/.claude/projects` and `~/.claude/history.jsonl` and nothing
 ## Build and test
 
 ```sh
-~/.local/blood/blood test                          # 46 tests on made-up samples
+~/.local/blood/blood test                          # 64 tests on made-up samples: 46 Terminal, 18 window
 ~/.local/blood/blood check && ~/.local/blood/blood lint
 ~/.local/blood/blood build --release -o ./claude-search
+./make-app.sh                                      # the window, as Claude Search.app in this folder
 ```
 
-`package.blood` pins `toolchain: "0.0.30"`. It also declares `ffi: Ffi {}`, which `std.os.mmap_ro` needs because it calls libc.
+`workspace.blood` pins `toolchain: "0.0.30"` and lists two packages: this folder (the Terminal tool) and `window/`. `package.blood` declares `ffi: Ffi {}`, which `std.os.mmap_ro` needs because it calls libc.
 
 ## Reading the code
 
@@ -76,7 +80,112 @@ Read the files in this order. Each has a `*_tests.blood` beside it.
 - **Contracts.** `find_word` has `requires from <= to && to <= hay.len`.
 - **Tests.** `test "..." { assert ... }` blocks live in `*_tests.blood`.
 
+## The window
+
+```sh
+./make-app.sh                 # builds Claude Search.app here; nothing is installed elsewhere
+open "Claude Search.app"      # or double-click it in Finder
+```
+
+| Key | What it does |
+|---|---|
+| typing | searches again on every key |
+| Up, Down, Page Up, Page Down | move the selection; the cursor stays in the box |
+| Return | copies `cd … && claude --resume …` and shows "Copied" |
+| Cmd+R | reads the sessions again |
+| Escape | clears the box; closes the window when the box is empty |
+
+The left side lists matches newest first: date, repo, who spoke, and the matching line. The right side shows the whole message. The footer shows matches, sessions searched, and how long the last search took. A prompt that is only in `history.jsonl` says "No session left to resume: nothing copied" on Return.
+
+The window searches what the Terminal tool searches by default: what I typed, Claude's replies, and old history prompts. It has no `--tools`, no filters, and no live updates. It sees new sessions after Cmd+R.
+
+### Why it is a second package
+
+`window/` is its own package, `claude_search.window`, and depends on this one with `.Path { path: ".." }`. When the window was a second `main` in the same package, the Terminal binary linked AppKit and Metal too. As a workspace member it does not: `./claude-search` links only libSystem.
+
+`window/package.blood` gives `ui` the two things `blood pkg add ui --dry-run` asks for (`allow_ffi`, and one callback by name) and `ui.app` one (`allow_ffi`).
+
+### Reading the window code
+
+Everything is in `window/`. Read in this order.
+
+1. **`main.blood`, top to `main`**: `Msg`, `State`, and the loop. This is the whole design.
+2. **`main.blood`, `on`**: what each message does to the state.
+3. **`main.blood`, `draw_window` down to `draw_footer`**: what the state looks like on screen.
+4. **`corpus.blood`**: `load` reads the sessions into memory, `Corpus.search` searches them.
+5. **`main_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
+6. **`bench.blood`** and **`shots.blood`**: timing on real sessions, and pictures over made-up ones.
+
+### The Blood ideas it uses
+
+**State.** One struct, `State`, holds everything the window knows: the text in the box, the matches, which one is selected, where the list is scrolled. Nothing else remembers anything. Field defaults (`query: str = ""`) must be constants or literals, which is why `LIST_H` is a constant and not `WINDOW_H - CHROME_H`.
+
+**Messages.** `Msg` is an enum with one case per thing that can happen: `.Typed { text }`, `.Move { by }`, `.Copy`, `.Escape`. The screen never changes the state. It sends a `Msg`, and `on(mut state, move msg, mut cmds)` is the one function that changes it. `mut state` at the call site shows the state can change. `move msg` hands the message over, so `on` can take the `text` out of `.Typed` without copying it.
+
+**Draw.** `draw(win, state, mut v)` declares the whole window from the state each time something changed: `v.col`, `v.row`, `v.field`, `v.text`. It borrows `state` without `mut`, so it cannot change it. Each node has a key (`"root"`, `"q"`, `"results"`). The keys are how `ui` knows a node is the same one as last time, and how `box_id()` names the search box to put the cursor in it. The preview pane's key holds the message number, so choosing another result makes a new pane scrolled to the top.
+
+**Closures.** Children go in a block that receives the view: `v.col("root", box) { mut v => ... }`. Most handlers are just a message to send (`v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })`). The wheel handler is a closure, because it has to read `dy` out of the event first. Blood closures are second-class: they are passed down and called, not stored in a struct. That is why handlers send messages: the message is the value that outlives the frame.
+
+**Effects, and why `on` has none.** `on` has no `needs`, so it cannot read a file or touch the clipboard. When it wants either, it writes a note in the state: `state.reload = true`, or `state.copy = command`. The loop in `main` does the work between turns and sends the result back as a message:
+
+```blood
+while open {
+    if state.reload {
+        state.reload = false
+        state.corpus = load(state.claude_dir, 1)
+        let _ = runner.send(mut state, .Main, .Loaded { took_ns: ... }, on)
+    }
+    copy_out(mut runner, mut state)
+    open = runner.next(mut state, shell, draw, on)
+}
+```
+
+This was forced by the tests, then turned out to be the clearest shape. `ui.Scene.step_with` would not take `on` while it needed services. With a pure `on`, a test is: send a message, look at the state.
+
+**Long lists.** `draw_results` declares only the rows on screen. `ui.VList` holds the row heights and the scroll position, and `state.list.shown()` gives the first and last visible row. Fifty thousand matches cost the same to draw as twenty. Three things to know:
+
+- `VList` counts in 1/64 of a point. `ui.engine.units(ROW_H)` converts.
+- `v.list` does not scroll by itself. The wheel comes in through `v.on_input_masked`, becomes `Msg.Wheel { dy }`, and `on` calls `state.list.scroll_by(dy)`.
+- Up and Down change `state.selected`, then `reveal` scrolls just far enough to show it.
+
+The preview pane is different: `v.scroll` handles its own wheel, because one message is small enough to declare whole.
+
+### Text in memory
+
+The Terminal tool maps every file and scans 140 MB on each run. That is right for one search and wrong for one search per key. At start, and on Cmd+R, `load` reads the files in parallel with `std.tasks.par_map_dynamic`, keeps only the text that can match, and closes every file. On my sessions that is under 1 MB of text out of about 140 MB on disk.
+
+`Corpus.text` is one `str` with all the pieces end to end, newest first. `Corpus.search` looks for the longest word with `claude_search.find_word`, finds which piece that place is in, and checks the other words inside that piece. Matches come out already in order, so there is no sort per key.
+
+A test in `corpus_tests.blood` runs twelve queries through both this and the Terminal tool's `search_in` on the same made-up sessions and expects the same results. `bench.blood` does the same on the real sessions and prints only "same" or "differs".
+
+### Testing without a screen
+
+`main_tests.blood` opens a `ui.Scene` with `ui.FakeShell` and `ui.OutlineText` (text measured without fonts), and sends real inputs: `.Commit { text }`, `.Key { key }`, `.Wheel { x, y, dy }`, `.Down` and `.Up` for a click. The `Fake` struct at the top wraps this so a test reads as typing and looking.
+
+```sh
+~/.local/blood/blood run claude_search.window.bench.main          # timings on real sessions, numbers only
+~/.local/blood/blood run claude_search.window.shots.main -- OUT   # PNGs of each step, made-up sessions
+```
+
+### Timings
+
+Measured on 25 session files, about 140 MB, 2,600 messages kept. "×10" lists every file ten times, in memory only. The target was 8 ms from a key to the new results.
+
+| | ×1 | ×10 |
+|---|---|---|
+| Read the sessions at start | 10–17 ms | 54–57 ms |
+| One search, slowest of 12 queries | 0.39 ms | 2.37 ms |
+| Key to drawn frame, median | 1.4–2.0 ms | 2.6 ms |
+| Key to drawn frame, slowest of 27 | 6.8 ms and 8.7 ms in two runs | 5.6 ms |
+| Down held for 300 rows, slowest | 4.7 ms | |
+| Preview of my longest message (17 KB), first frame | 3.9 ms | |
+
+Misses: one frame of 27 was 8.7 ms in one run, the first key after start. A made-up message of 370 KB took 21.9 ms to show first and 12.4 ms after. Frames were drawn by the real renderer into memory, not to the screen.
+
 ## Limits
 
 - The "what counts as mine" rules come from looking at Claude Code 2.1 session files. A new Claude Code version can add record types or flags. The rules are all in `transcript.blood`.
 - Bad lines are counted two ways: a line that does not start with `{` and end with `}`, or a line that has every word but fails to parse. A broken line without the words is not parsed, so it is not counted.
+- The window holds about 200 MB after start on my sessions, with a peak near 400 MB while reading. Most of it is freed read buffers the allocator has not given back. The text kept is under 1 MB.
+- The window needs Cmd+R to see new sessions, and it does not keep tool output, so it has nothing like `--tools`.
+- `make-app.sh` signs nothing beyond what the linker does. The app runs on this Mac. It is not made to be sent to another one.
