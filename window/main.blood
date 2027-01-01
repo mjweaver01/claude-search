@@ -1,0 +1,46 @@
+namespace claude_search.window
+
+// The Mac window. Stage 2, step 1: a search box over an empty list.
+
+@derive(Copy, Eq, Show)
+pub enum Win { Main }
+
+@derive(Eq, Show)
+pub enum Msg { Started, Typed { text: str } }
+
+pub struct State { query: str = "" }
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open<Win, Msg>()
+        defer runner.close()
+        let state = State {}
+        let open = runner.next(mut state, shell, draw, on)
+        if !runner.is_open(.Main) { return 2 }
+        let _ = runner.send(mut state, .Main, .Started, on)
+        while open { open = runner.next(mut state, shell, draw, on) }
+        0
+    }
+}
+
+fn shell(_state: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window(.Main, "Claude Search", 980.0, 640.0)
+}
+
+fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
+        v.col("results", ui.Box { h: .Fill }) { mut v =>
+            v.text("empty", "Type to search your Claude Code sessions.", ui.StyleId.none())
+        }
+    }
+}
+
+fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Started => cmds.focus(ui.key("root").child("q")),
+        .Typed { text } => state.query = text,
+    }
+}
