@@ -4,7 +4,8 @@
 set -eu
 cd "$(dirname "$0")"
 
-BLOOD="${BLOOD:-$HOME/.local/blood/blood}"
+# Use `blood` from the PATH, or say where it is: BLOOD=/path/to/blood ./make-app.sh
+BLOOD="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
 APP="Claude Search.app"
 
 "$BLOOD" build --release claude_search.window.main -o ./claude-search-window
