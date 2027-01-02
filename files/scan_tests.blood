@@ -34,7 +34,7 @@ fn same_as_fresh(tree: Tree) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.
 }
 
 test "a folder's total is everything inside it, at every depth" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-totals")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -61,7 +61,7 @@ test "a folder's total is everything inside it, at every depth" {
 }
 
 test "a file with two names is counted once, under the first name by path" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-links")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -91,7 +91,7 @@ test "a file with two names is counted once, under the first name by path" {
 }
 
 test "a symlink is counted as itself and never followed, even in a loop" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-loop")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -110,7 +110,7 @@ test "a symlink is counted as itself and never followed, even in a loop" {
 }
 
 test "a sparse file takes less space on disk than its length" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-sparse")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -125,7 +125,7 @@ test "a sparse file takes less space on disk than its length" {
 }
 
 test "a folder that refuses to be read is marked, and totals above it say at least" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-refused")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -144,7 +144,7 @@ test "a folder that refuses to be read is marked, and totals above it say at lea
 }
 
 test "names with emoji, accents and spaces keep their bytes" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-names")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -160,7 +160,7 @@ test "names with emoji, accents and spaces keep their bytes" {
 }
 
 test "totals follow a file that is made, grows, is renamed, moves and is deleted" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-changes")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -212,7 +212,7 @@ test "totals follow a file that is made, grows, is renamed, moves and is deleted
 }
 
 test "a folder that arrives with things in it is read all the way down, and one that leaves takes them along" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-folders")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -257,7 +257,7 @@ test "a file's flags say when a folder is kept in iCloud" {
 }
 
 test "a folder kept in iCloud is never opened" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-cloud")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -299,7 +299,7 @@ test "a folder kept in iCloud is never opened" {
 }
 
 test "a folder on the hold list waits, and is filled when asked for" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("files-hold")?
         let root = tmp.path()
         defer std.r#test.TempDir.close_quiet(move tmp)

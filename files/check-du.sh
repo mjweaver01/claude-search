@@ -23,7 +23,7 @@ if [ -z "$BLOOD" ]; then echo "blood was not found" >&2; exit 1; fi
 
 WORK="$(mktemp -d)"
 trap 'chmod -R u+rwx "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
-"$BLOOD" build --release blood_search.files.main -o "$WORK/files" >/dev/null
+"$BLOOD" build --release blood_search.files.tool.main -o "$WORK/files" >/dev/null
 
 bad=0
 check() {

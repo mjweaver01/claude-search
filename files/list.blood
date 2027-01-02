@@ -103,6 +103,11 @@ pub shareable extern service Policy {
     fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32 fails { std.os.Errno } = "setiopolicy_np";
 }
 
+/// The two kernel calls the scanner uses that Blood's `std` does not have:
+/// the folder listing from Blood's `walk` package, and `Policy` above. A
+/// `main` provides this one name.
+pub layer Kernel = { walk.DarwinBulkSys, Policy }
+
 /// `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`, `IOPOL_SCOPE_PROCESS` and
 /// `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`, from `sys/resource.h`.
 const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3
