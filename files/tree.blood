@@ -1,0 +1,519 @@
+namespace blood_search.files
+
+// Every file and folder that was found, in flat arrays. An entry is a number:
+// `entries[i]` holds its sizes and its links to other entries, and its name
+// is a stretch of one shared block of bytes. Nothing is allocated per entry.
+//
+// Read in this order: Entry, Tree, `merge` (a folder's first listing),
+// `relist` (a folder listed again after a change), then the hard links.
+
+/// "No entry": the parent of the root, the end of a list of children.
+pub const NONE: u32 = 0xffffffff
+
+/// One file or folder: 40 bytes.
+@derive(Copy)
+pub struct Entry {
+    /// The folder this is in.
+    parent: u32,
+    /// The first thing inside, for a folder. The rest follow through `next`.
+    child: u32 = NONE,
+    /// The next thing in the same folder.
+    next: u32 = NONE,
+    /// How many files and folders are inside, at every depth.
+    items: u32 = 0,
+    /// When it last changed, in seconds since 1970.
+    mtime: u32 = 0,
+    /// DIR, LINK, HARD and the rest, from list.blood.
+    flags: u16 = 0,
+    spare: u16 = 0,
+    /// Space on disk in bytes. For a folder: of everything inside.
+    disk: u64 = 0,
+    /// Length in bytes. For a folder: of everything inside.
+    len: u64 = 0,
+}
+
+/// One name of a file that has several (a hard link).
+@derive(Copy)
+pub struct HardName { ino: u64, entry: u32 }
+
+pub struct Tree {
+    /// The folder the scan started at, as a full path.
+    root_path: str,
+    entries: Vec<Entry> = [],
+    /// Where each entry's name starts in `names`. Names are added in entry
+    /// order, so a name ends where the next one starts: this has one more
+    /// number than there are entries.
+    name_at: Vec<u32> = [],
+    names: std.bytes.Bytes,
+    /// For each entry, how many things at or below it are not counted yet
+    /// or could not be read. Above 0, its total is "at least".
+    missing: Vec<u32> = [],
+    /// The entry for each number the scanner gave a folder.
+    tickets: Vec<u32> = [],
+    /// Every name of every file with more than one name, and which name
+    /// each such file's space is counted under.
+    hard: Vec<HardName> = [],
+    owner: Map<u64, u32>,
+    /// Entries that are still on disk.
+    alive: u64 = 0,
+    /// Folders that could not be read.
+    refused: u64 = 0,
+    /// Folders waiting to be read.
+    waiting: u64 = 0,
+    /// Goes up by one on every change, so a view knows when to look again.
+    version: u64 = 0,
+}
+
+/// An empty tree: only the folder at `root_path`, not read yet.
+pub fn Tree.new(move root_path: str) -> Tree {
+    let tree = Tree { root_path, names: std.bytes.Bytes.new(), owner: Map.new<u64, u32>() }
+    tree.entries.push(Entry { parent: NONE, flags: DIR | PENDING })
+    tree.name_at.push(0)
+    tree.name_at.push(0)
+    tree.missing.push(1)
+    tree.alive = 1
+    tree.waiting = 1
+    tree
+}
+
+pub fn Tree.len(tree: Tree) -> u64 { tree.entries.len() }
+
+pub fn Tree.has(tree: Tree, e: u32, flag: u16) -> bool {
+    (tree.entries[e.to_u64()].flags & flag) != 0
+}
+
+pub fn Tree.is_dir(tree: Tree, e: u32) -> bool { tree.has(e, DIR) }
+
+/// The name of entry `e` as bytes. The root's name is empty.
+pub fn Tree.name_bytes(tree: Tree, e: u32) -> [u8] from { tree } {
+    tree.names.view_range(tree.name_at[e.to_u64()].to_u64(), tree.name_at[e.to_u64() + 1].to_u64())
+}
+
+/// The name of entry `e`. The root is named by the last part of its path.
+pub fn Tree.name(tree: Tree, e: u32) -> str {
+    if e == 0 { return last_part(tree.root_path) }
+    std.text.from_utf8_lossy(tree.name_bytes(e))
+}
+
+/// "c" for "/a/b/c", and "/" for "/".
+pub fn last_part(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    if cut == path.len() { return path.clone() }
+    path[cut..path.len()].clone()
+}
+
+/// The full path of entry `e`, written after what `out` already holds.
+pub fn Tree.push_path(tree: Tree, e: u32, mut out: std.bytes.Bytes) {
+    let chain: Vec<u32> = []
+    let at = e
+    while at != 0 && at != NONE {
+        chain.push(at)
+        at = tree.entries[at.to_u64()].parent
+    }
+    out.push_str(tree.root_path)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if out.len() == 0 || out.byte(out.len() - 1) != '/' { out.push_byte('/') }
+        out.push_bytes(tree.name_bytes(chain[i]))
+    }
+}
+
+/// The full path of entry `e`.
+pub fn Tree.path(tree: Tree, e: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    tree.push_path(e, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// True when entry `a`'s full path sorts before entry `b`'s.
+fn Tree.path_before(tree: Tree, a: u32, b: u32) -> bool {
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    tree.push_path(a, mut left)
+    tree.push_path(b, mut right)
+    std.bytes.cmp(left.view_of(), right.view_of()) is .Less
+}
+
+/// True when `e` is `folder` or is inside it at any depth.
+pub fn Tree.is_within(tree: Tree, e: u32, folder: u32) -> bool {
+    let at = e
+    while at != NONE {
+        if at == folder { return true }
+        at = tree.entries[at.to_u64()].parent
+    }
+    false
+}
+
+/// The entry at `path`, when it is in the tree and still on disk.
+pub fn Tree.find(tree: Tree, path: str) -> Option<u32> {
+    let root = tree.root_path
+    if path == root { return .Some(0) }
+    let skip = if root.ends_with("/") { root.len() } else { root.len() + 1 }
+    if path.len() < skip || !path.starts_with(root) || path.byte(skip - 1) != '/' { return .None }
+    let bytes = std.bytes.of_str(path)
+    let at: u32 = 0
+    let from = skip
+    while from < bytes.len() {
+        let to = std.bytes.find_byte(bytes, from, bytes.len(), '/')
+        if to > from {
+            let .Some(next) = tree.child_named(at, bytes.view_of()[from..to]) else { return .None }
+            at = next
+        }
+        from = to + 1
+    }
+    .Some(at)
+}
+
+/// The thing called `name` in `folder`.
+pub fn Tree.child_named(tree: Tree, folder: u32, name: [u8]) -> Option<u32> {
+    let at = tree.entries[folder.to_u64()].child
+    while at != NONE {
+        if std.bytes.eq(tree.name_bytes(at), name) { return .Some(at) }
+        at = tree.entries[at.to_u64()].next
+    }
+    .None
+}
+
+/// True while `e` makes totals above it incomplete: it waits to be read,
+/// waits behind a button, or could not be read.
+fn is_hole(flags: u16) -> bool { (flags & (PENDING | HELD | UNREAD)) != 0 }
+
+/// Adds to the totals of `from` and of every folder above it. This is how a
+/// folder's size comes to include everything inside: each change is added
+/// once to each parent, on the way up to the root.
+fn Tree.add_up(mut tree: Tree, from: u32, disk: i64, len: i64, items: i64, missing: i64) {
+    let at = from
+    while at != NONE {
+        let i = at.to_u64()
+        tree.entries[i].disk = plus(tree.entries[i].disk, disk)
+        tree.entries[i].len = plus(tree.entries[i].len, len)
+        tree.entries[i].items = plus(tree.entries[i].items.to_u64(), items).to_u32()
+        tree.missing[i] = plus(tree.missing[i].to_u64(), missing).to_u32()
+        at = tree.entries[i].parent
+    }
+}
+
+/// `value + change`, never below 0.
+fn plus(value: u64, change: i64) -> u64 {
+    if change >= 0 { return value + change.to_u64() }
+    let less = (0 - change).to_u64()
+    if less > value { 0 } else { value - less }
+}
+
+/// Changes the flags of `e`, and keeps the counts that depend on them.
+fn Tree.set_flags(mut tree: Tree, e: u32, flags: u16) {
+    let old = tree.entries[e.to_u64()].flags
+    if old == flags { return }
+    tree.entries[e.to_u64()].flags = flags
+    if is_hole(old) != is_hole(flags) { tree.add_up(e, 0, 0, 0, if is_hole(flags) { 1 } else { -1 }) }
+    tree.count_flags(old, -1)
+    tree.count_flags(flags, 1)
+}
+
+fn Tree.count_flags(mut tree: Tree, flags: u16, by: i64) {
+    if (flags & DEAD) != 0 { return }
+    if (flags & UNREAD) != 0 && (flags & DIR) != 0 { tree.refused = plus(tree.refused, by) }
+    if (flags & (PENDING | HELD)) != 0 { tree.waiting = plus(tree.waiting, by) }
+}
+
+/// Says which entry the scanner's number `ticket` means.
+fn Tree.set_ticket(mut tree: Tree, ticket: u32, e: u32) {
+    while tree.tickets.len() <= ticket.to_u64() { tree.tickets.push(NONE) }
+    tree.tickets[ticket.to_u64()] = e
+}
+
+/// The entry a listing is for, or NONE when that folder is gone.
+pub fn Tree.entry_of(tree: Tree, ticket: u32) -> u32 {
+    if ticket.to_u64() >= tree.tickets.len() { return NONE }
+    let e = tree.tickets[ticket.to_u64()]
+    if e != NONE && tree.has(e, DEAD) { NONE } else { e }
+}
+
+/// Makes `ticket` mean the folder `e`: the window asked the scanner to read
+/// `e`, and the scanner's first listing for it carries this number.
+pub fn Tree.expect(mut tree: Tree, ticket: u32, e: u32) {
+    tree.set_ticket(ticket, e)
+}
+
+/// Adds one thing to `folder` and returns its entry. The caller adds its
+/// sizes to the folders above.
+fn Tree.add_entry(mut tree: Tree, folder: u32, found: Found, name: [u8]) -> u32 {
+    let e = tree.entries.len().to_u32()
+    tree.entries.push(Entry {
+        parent: folder,
+        next: tree.entries[folder.to_u64()].child,
+        mtime: found.mtime,
+        flags: found.flags,
+        disk: found.disk,
+        len: found.len,
+    })
+    tree.entries[folder.to_u64()].child = e
+    tree.names.push_bytes(name)
+    tree.name_at.push(tree.names.len().to_u32())
+    tree.missing.push(0)
+    tree.alive += 1
+    e
+}
+
+/// What adding or changing things did to a folder's totals.
+struct Sum { disk: i64 = 0, len: i64 = 0, items: i64 = 0, missing: i64 = 0 }
+
+/// Adds the thing `found` to `folder`: a new entry, with its flags settled.
+/// A folder that still has to be read is marked as waiting, and goes in
+/// `wanted` when the scanner has not already planned to read it.
+fn Tree.place(mut tree: Tree, folder: u32, found: Found, name: [u8], mut sum: Sum, mut wanted: Vec<u32>) {
+    let fresh = found
+    if (fresh.flags & DIR) != 0 && (fresh.flags & (CLOUD | AWAY | UNREAD | HELD)) == 0 { fresh.flags |= PENDING }
+    let e = tree.add_entry(folder, fresh, name)
+    if (fresh.flags & PENDING) != 0 {
+        if fresh.ticket != 0 { tree.set_ticket(fresh.ticket, e) } else { wanted.push(e) }
+    }
+    tree.count_flags(fresh.flags, 1)
+    sum.items += 1
+    if is_hole(fresh.flags) {
+        tree.missing[e.to_u64()] = 1
+        sum.missing += 1
+    }
+    if (fresh.flags & HARD) != 0 && !tree.claim(e, fresh.ino) { return }
+    sum.disk += fresh.disk.to_i64()
+    sum.len += fresh.len.to_i64()
+}
+
+/// Takes in what the scanner found in one folder. The first listing of a
+/// folder fills it; a later one is compared with what is there (`relist`).
+/// `wanted` receives new folders that nobody is reading yet.
+pub fn Tree.merge(mut tree: Tree, listing: Listing, mut wanted: Vec<u32>) {
+    let folder = tree.entry_of(listing.ticket)
+    if folder == NONE { return }
+    tree.version += 1
+    let flags = tree.entries[folder.to_u64()].flags
+    let settled = flags & ~(PENDING | HELD | UNREAD)
+    match listing.outcome {
+        .Refused => {
+            tree.set_flags(folder, settled | UNREAD)
+            return
+        }
+        .Held => {
+            tree.set_flags(folder, settled | HELD)
+            return
+        }
+        .Cloud => {
+            tree.set_flags(folder, settled | CLOUD)
+            return
+        }
+        .Away => {
+            tree.set_flags(folder, settled | AWAY)
+            return
+        }
+        .Gone => {
+            // Its parent's next listing takes it out of the tree.
+            tree.set_flags(folder, settled)
+            return
+        }
+        .Read => {}
+    }
+    if tree.entries[folder.to_u64()].child != NONE {
+        tree.set_flags(folder, settled)
+        tree.relist(folder, listing, mut wanted)
+        return
+    }
+    let sum = Sum {}
+    for i in 0..listing.found.len() {
+        tree.place(folder, listing.found[i], listing.name(i), mut sum, mut wanted)
+    }
+    tree.add_up(folder, sum.disk, sum.len, sum.items, sum.missing)
+    tree.set_flags(folder, settled)
+}
+
+/// The bits that say what a thing is. When these differ between the old
+/// and the new listing, it is a different thing with the same name.
+const NATURE: u16 = DIR | LINK | CLOUD | AWAY
+
+/// A number for a name, to find it in a table.
+@overflow(wrap)
+fn name_key(name: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for byte in name {
+        hash = (hash ^ byte.to_u64()) * 0x100000001b3
+    }
+    hash
+}
+
+/// A folder was listed again. Compares the listing with the folder's
+/// entries by name: new things are added, missing things are taken out
+/// with everything inside them, and changed sizes are added to (or taken
+/// from) every folder above.
+fn Tree.relist(mut tree: Tree, folder: u32, listing: Listing, mut wanted: Vec<u32>) {
+    let known = Map.new<u64, u32>()
+    let at = tree.entries[folder.to_u64()].child
+    while at != NONE {
+        known.insert(name_key(tree.name_bytes(at)), at)
+        at = tree.entries[at.to_u64()].next
+    }
+    let sum = Sum {}
+    let gone: Vec<u32> = []
+    for i in 0..listing.found.len() {
+        let found = listing.found[i]
+        let name = listing.name(i)
+        let key = name_key(name)
+        let old = known.lookup(key) ?? NONE
+        if old == NONE || !std.bytes.eq(tree.name_bytes(old), name) {
+            tree.place(folder, found, name, mut sum, mut wanted)
+            continue
+        }
+        let _ = known.remove(key)
+        let was = tree.entries[old.to_u64()]
+        let same_nature = (was.flags & NATURE) == (found.flags & NATURE)
+        if !same_nature || ((was.flags | found.flags) & HARD) != 0 && (was.flags & DIR) == 0 {
+            // A different thing under the same name, or a file with several
+            // names: take the old one out and put the new one in.
+            gone.push(old)
+            tree.place(folder, found, name, mut sum, mut wanted)
+            continue
+        }
+        tree.entries[old.to_u64()].mtime = found.mtime
+        if (was.flags & DIR) != 0 { continue }
+        // A plain file: only its sizes can have changed.
+        tree.entries[old.to_u64()].disk = found.disk
+        tree.entries[old.to_u64()].len = found.len
+        sum.disk += found.disk.to_i64() - was.disk.to_i64()
+        sum.len += found.len.to_i64() - was.len.to_i64()
+        if ((was.flags ^ found.flags) & UNREAD) != 0 { tree.set_flags(old, (was.flags & ~UNREAD) | (found.flags & UNREAD)) }
+    }
+    for old in known.values() { gone.push(old) }
+    tree.add_up(folder, sum.disk, sum.len, sum.items, sum.missing)
+    for old in gone { tree.remove(old) }
+}
+
+/// Takes `e` and everything inside it out of the tree, and its sizes out
+/// of every folder above. The entries stay in the arrays, marked DEAD: a
+/// fresh scan starts a new tree without them.
+pub fn Tree.remove(mut tree: Tree, e: u32) {
+    if e == 0 || e == NONE || tree.has(e, DEAD) { return }
+    tree.version += 1
+    let parent = tree.entries[e.to_u64()].parent
+    // Unhook it from its folder's list.
+    let at = tree.entries[parent.to_u64()].child
+    if at == e {
+        tree.entries[parent.to_u64()].child = tree.entries[e.to_u64()].next
+    } else {
+        while at != NONE {
+            let next = tree.entries[at.to_u64()].next
+            if next == e {
+                tree.entries[at.to_u64()].next = tree.entries[e.to_u64()].next
+                break
+            }
+            at = next
+        }
+    }
+    let top = tree.entries[e.to_u64()]
+    let counted = (top.flags & SHARED) == 0
+    tree.add_up(parent, if counted { 0 - top.disk.to_i64() } else { 0 }, if counted { 0 - top.len.to_i64() } else { 0 }, -1 - top.items.to_i64(), 0 - tree.missing[e.to_u64()].to_i64())
+    // Mark it and everything inside.
+    let stack: Vec<u32> = [e]
+    let links: Vec<u32> = []
+    while !stack.is_empty() {
+        let at = stack.pop() ?? NONE
+        let entry = tree.entries[at.to_u64()]
+        tree.count_flags(entry.flags, -1)
+        tree.entries[at.to_u64()].flags = entry.flags | DEAD
+        tree.alive -= 1
+        if (entry.flags & HARD) != 0 { links.push(at) }
+        let child = entry.child
+        while child != NONE {
+            stack.push(child)
+            child = tree.entries[child.to_u64()].next
+        }
+    }
+    for link in links { tree.release(link) }
+}
+
+/// A new name `e` of the file numbered `ino`. A file's space is counted
+/// once, under the first of its names by path; every other name is SHARED.
+/// True when `e` is the name that counts. If it took over from another
+/// name, that name's sizes leave the folders above it.
+fn Tree.claim(mut tree: Tree, e: u32, ino: u64) -> bool {
+    tree.hard.push(HardName { ino, entry: e })
+    let holder = tree.owner.lookup(ino) ?? NONE
+    if holder == NONE || tree.has(holder, DEAD) {
+        tree.owner.insert(ino, e)
+        return true
+    }
+    if !tree.path_before(e, holder) {
+        tree.entries[e.to_u64()].flags |= SHARED
+        return false
+    }
+    let was = tree.entries[holder.to_u64()]
+    tree.entries[holder.to_u64()].flags = was.flags | SHARED
+    tree.add_up(was.parent, 0 - was.disk.to_i64(), 0 - was.len.to_i64(), 0, 0)
+    tree.owner.insert(ino, e)
+    true
+}
+
+/// The name `e` of a file with several names went away. If the file's space
+/// was counted under it, the first name left by path takes over, and the
+/// space moves to the folders above that name.
+fn Tree.release(mut tree: Tree, e: u32) {
+    let ino: u64 = 0
+    let found = false
+    let kept: Vec<HardName> = []
+    for name in tree.hard {
+        if name.entry == e {
+            ino = name.ino
+            found = true
+        } else {
+            kept.push(name)
+        }
+    }
+    tree.hard = kept
+    if !found || (tree.owner.lookup(ino) ?? NONE) != e { return }
+    let heir = NONE
+    for name in tree.hard {
+        if name.ino != ino || tree.has(name.entry, DEAD) { continue }
+        if heir == NONE || tree.path_before(name.entry, heir) { heir = name.entry }
+    }
+    if heir == NONE {
+        let _ = tree.owner.remove(ino)
+        return
+    }
+    tree.owner.insert(ino, heir)
+    let now = tree.entries[heir.to_u64()]
+    tree.entries[heir.to_u64()].flags = now.flags & ~SHARED
+    tree.add_up(now.parent, now.disk.to_i64(), now.len.to_i64(), 0, 0)
+}
+
+/// True when the total of `e` may be too small: something inside it has
+/// not been read, or could not be.
+pub fn Tree.at_least(tree: Tree, e: u32) -> bool { tree.missing[e.to_u64()] > 0 }
+
+/// A size the way Finder writes it, in units of 1000: "512 bytes",
+/// "46 KB", "12.3 MB", "1.07 GB".
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    if bytes < 999500 { return "${(bytes + 500) / 1000} KB" }
+    if bytes < 999950000 {
+        let tenths = (bytes + 50000) / 100000
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    let unit: u64 = 1000000000
+    let name = "GB"
+    if bytes >= 999995000000 {
+        unit = 1000000000000
+        name = "TB"
+    }
+    let cents = (bytes + unit / 200) / (unit / 100)
+    "${cents / 100}.${if cents % 100 < 10 { "0" } else { "" }}${cents % 100} $name"
+}
+
+/// A count with thousands set apart: "1,234,567".
+pub fn count_text(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

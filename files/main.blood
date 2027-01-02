@@ -1,0 +1,31 @@
+namespace blood_search.files
+
+// `blood run blood_search.files.main -- PATH` prints the totals of a folder:
+// the scanner with no window, to check its numbers against `du`.
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks, std.os.Libc, walk.DarwinBulkSys, Policy } {
+        let path = std.sys.Env.arg(0) ?? "."
+        let guarded = never_download()
+        let started = std.perf.now_ns()
+        let tree = scan_all(path, [])
+        let took_ns = std.perf.now_ns() - started
+        let root = tree.entries[0]
+        if tree.has(0, UNREAD) || tree.has(0, AWAY) || tree.has(0, CLOUD) {
+            std.sys.Stdio.eprintln("files: $path could not be read")
+            return 1
+        }
+        let out = ""
+        out.push("${if tree.at_least(0) { "at least " } else { "" }}${size_text(root.disk)} on disk · ${size_text(root.len)} long\n")
+        out.push("disk_kb ${(root.disk + 1023) / 1024}\n")
+        out.push("disk_bytes ${root.disk}\n")
+        out.push("len_bytes ${root.len}\n")
+        out.push("items ${root.items}\n")
+        out.push("not_read ${tree.refused}\n")
+        out.push("names_bytes ${tree.names.len()}\n")
+        out.push("scan_ms ${took_ns / 1000000}\n")
+        out.push("icloud_guard ${if guarded { "on" } else { "refused" }}\n")
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
