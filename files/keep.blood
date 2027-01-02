@@ -1,0 +1,275 @@
+namespace blood_search.files
+
+// The background side of the Files view. Two tasks run beside the window:
+//
+//   keep   watches the folder for changes and does the reading the window
+//          asks for. One thread does both, so a folder's listings reach the
+//          window in the order they were made.
+//   gate   reads the folders macOS may ask permission for. Such a read can
+//          wait for minutes on a person, and must hold up nothing else.
+//
+// Neither touches the tree. They send what they found down a channel, and
+// the window, which owns the tree, takes it in (`Tree.merge`).
+
+/// What the window asks for.
+pub enum Ask {
+    /// Read the folder at `path` and everything under it. `anchor` is its
+    /// entry in the window's tree. `epoch` says which tree: a higher one
+    /// than before means the window started over.
+    Read { epoch: u32, id: u32, path: str, anchor: u32, hold: Vec<str>, careful: bool },
+    /// The folder at `path` has been read: changes inside it count from now on.
+    Release { path: str },
+}
+
+/// What the tasks tell the window.
+pub enum Note {
+    /// A folder's listing, from a read the window asked for. `anchor` is
+    /// NONE except on the first listing of a read.
+    Found { epoch: u32, anchor: u32, listing: Listing },
+    /// A folder listed again because something in it changed.
+    Changed { epoch: u32, path: str, listing: Listing },
+    /// The read `id` is finished.
+    Done { epoch: u32, id: u32 },
+    /// The watcher lost events: only a fresh scan is sure to be right.
+    Lost,
+    /// Whether changes are being watched at all.
+    Watching { on: bool },
+}
+
+/// How many changed folders are listed again between two steps of a scan.
+const RELISTS_A_TURN: u64 = 256
+
+/// More changed folders than this at once and a fresh scan is cheaper.
+const TOO_MANY_CHANGES: u64 = 50000
+
+/// How long the keeper sleeps when there is nothing to do, in milliseconds.
+/// It wakes at once for a change on disk, and after this long for an ask.
+const IDLE_WAIT_MS: u64 = 200
+
+/// A read the window asked for, in progress.
+struct Reading { epoch: u32, id: u32, anchor: u32, scan: Scan, first: bool = true }
+
+/// Everything the keeper remembers between turns.
+struct Keeper {
+    root: str,
+    disk_id: u64,
+    /// Which of the window's trees the work is for.
+    epoch: u32 = 0,
+    /// The last number given to a folder.
+    ticket: u32 = 0,
+    /// Folders whose changes are not followed yet: they wait for permission.
+    held: Vec<str> = [],
+    /// Reads asked for and not finished, oldest first.
+    waiting: Vec<Reading> = [],
+    /// Folders in which something changed, to list again.
+    dirty: Set<str>,
+    listings: Vec<Listing> = [],
+    buf: std.bytes.Bytes,
+}
+
+/// Watches `root` and serves the window's asks until `asks` is closed.
+/// `coalesce_ms` is how long the watcher gathers changes before it reports.
+pub fn keep(root: str, coalesce_ms: u64, asks: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>)
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
+{
+    let keeper = Keeper { root: root.clone(), disk_id: disk_of(root), dirty: Set.new<str>(), buf: std.bytes.Bytes.new() }
+    // The watcher starts before any reading, so nothing that changes
+    // during the first scan is missed.
+    let .Some(w) = open_watcher(root, coalesce_ms) else {
+        // No watcher: the window still reads, it just does not follow changes.
+        let _ = notes.send(Note.Watching { on: false })
+        while keeper.take_asks(asks) {
+            if !keeper.read_a_step(notes) { std.time.sleep(std.time.millis(IDLE_WAIT_MS.to_i64())) }
+        }
+        return
+    }
+    let _ = notes.send(Note.Watching { on: true })
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    while keeper.take_asks(asks) {
+        let busy = keeper.read_a_step(notes)
+        // While reading, only look at what changed. When idle, sleep here
+        // until something changes or the wait runs out.
+        let wait = if busy || !keeper.dirty.is_empty() { 0 } else { IDLE_WAIT_MS }
+        let _ = w.next_batch(mut events, wait) catch { std.sys.IoError { .. } => 0 }
+        if w.take_overflow(mut lost) > 0 || keeper.dirty.len() > TOO_MANY_CHANGES {
+            lost.clear()
+            events.clear()
+            keeper.dirty = Set.new<str>()
+            let _ = notes.send(Note.Lost)
+        }
+        for event in events {
+            // Whatever happened to a thing, its folder is listed again.
+            let folder = std.path.parent(event.path) catch { std.NotFound { .. } => continue }
+            if is_under(folder, keeper.root) { let _ = keeper.dirty.insert(folder) }
+        }
+        events.clear()
+        keeper.list_changed(notes)
+    }
+    watch.Watch.close(move w)
+}
+
+/// Takes in what the window asked for since the last turn. False when the
+/// window closed the channel: time to stop.
+fn Keeper.take_asks(mut keeper: Keeper, asks: std.sync.Channel<Ask>) -> bool needs { std.os.Libc } {
+    loop {
+        match asks.try_recv() {
+            .Ok(.Read { epoch, id, path, anchor, hold, careful }) => {
+                if epoch > keeper.epoch {
+                    // The window started over: drop the old tree's work.
+                    keeper.epoch = epoch
+                    keeper.waiting.clear()
+                    keeper.dirty = Set.new<str>()
+                    keeper.held = hold.clone()
+                }
+                if epoch == keeper.epoch {
+                    keeper.ticket += 1
+                    let scan = Scan.of(path, keeper.ticket, move hold)
+                    scan.careful = careful
+                    keeper.waiting.push(Reading { epoch, id, anchor, scan })
+                }
+            }
+            .Ok(.Release { path }) => keeper.held.retain { kept => kept != path },
+            .Err(.Empty) => return true,
+            .Err(.Closed) => return false,
+        }
+    }
+}
+
+/// One step of the oldest read: a batch of folders, sent to the window.
+/// False when there is no read to do.
+fn Keeper.read_a_step(mut keeper: Keeper, notes: std.sync.Channel<Note>) -> bool
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks }
+{
+    if keeper.waiting.is_empty() { return false }
+    let more = keeper.waiting[0].scan.step(mut keeper.ticket, mut keeper.listings)
+    let epoch = keeper.epoch
+    let anchor = if keeper.waiting[0].first { keeper.waiting[0].anchor } else { NONE }
+    for listing in move std.mem.take(mut keeper.listings) {
+        let _ = notes.send(Note.Found { epoch, anchor, listing })
+        anchor = NONE
+        keeper.waiting[0].first = false
+    }
+    if !more || keeper.waiting[0].scan.is_done() {
+        let _ = notes.send(Note.Done { epoch, id: keeper.waiting[0].id })
+        let _ = try keeper.waiting.remove(0)
+    }
+    true
+}
+
+/// Lists again some of the folders in which something changed.
+fn Keeper.list_changed(mut keeper: Keeper, notes: std.sync.Channel<Note>) needs { std.os.Libc, walk.DarwinBulkSys } {
+    if keeper.dirty.is_empty() { return }
+    let now: Vec<str> = []
+    let later = Set.new<str>()
+    for path in keeper.dirty.items_view() {
+        if now.len() < RELISTS_A_TURN { now.push(path.clone()) } else { let _ = later.insert(path.clone()) }
+    }
+    keeper.dirty = later
+    for path in move now {
+        // A folder that waits for permission is left alone, and so is one
+        // kept in iCloud.
+        if under_any(path, keeper.held) || is_cloud(path) { continue }
+        let listing = list_folder(path, 0, keeper.disk_id, mut keeper.buf)
+        let _ = notes.send(Note.Changed { epoch: keeper.epoch, path, listing })
+    }
+}
+
+/// A watcher on `root`, or none when macOS will not give one.
+fn open_watcher(root: str, coalesce_ms: u64) -> Option<watch.Watch> needs { std.os.Libc, std.sys.Fs } {
+    // No ignore rules: hidden files, caches and node_modules all count.
+    let config = watch.Config { ignore: [], coalesce_ms, gitignore: false }
+    let w = watch.Watch.open(move config) catch { std.sys.IoError { .. } => return .None }
+    if w.attach(root) is .None {
+        watch.Watch.close(move w)
+        return .None
+    }
+    .Some(w)
+}
+
+/// True when `path` is `folder` or inside it.
+pub fn is_under(path: str, folder: str) -> bool {
+    if !path.starts_with(folder) { return false }
+    path.len() == folder.len() || folder.ends_with("/") || path.byte(folder.len()) == '/'
+}
+
+fn under_any(path: str, folders: [str]) -> bool {
+    for folder in folders {
+        if is_under(path, folder) { return true }
+    }
+    false
+}
+
+/// Serves reads one at a time until `asks` is closed. The window sends
+/// here the folders macOS may ask permission for: while a person is
+/// deciding, this task waits inside `open`, and only this task.
+pub fn gate(asks: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, first_ticket: u32)
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks }
+{
+    // Numbers from a range of their own, far from the keeper's.
+    let ticket = first_ticket
+    let listings: Vec<Listing> = []
+    loop {
+        let ask = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let .Read { epoch, id, path, anchor, hold, careful } = move ask else { continue }
+        ticket += 1
+        let scan = Scan.of(path, ticket, move hold)
+        scan.careful = careful
+        let first = true
+        while scan.step(mut ticket, mut listings) {
+            for listing in move listings {
+                let _ = notes.send(Note.Found { epoch, anchor: if first { anchor } else { NONE }, listing })
+                first = false
+            }
+            listings = []
+        }
+        let _ = notes.send(Note.Done { epoch, id })
+    }
+}
+
+/// The keeper's numbers start at 0 and the gate's here, so the two never
+/// give the same number to different folders.
+pub const GATE_TICKETS: u32 = 0x80000000
+
+/// What taking in a note meant for the window.
+@derive(Copy, Eq, Show)
+pub enum Took {
+    /// Nothing to show: the note was for an older tree, or for a folder
+    /// that is gone or not read yet.
+    Nothing,
+    /// The tree changed.
+    Changed,
+    /// The read with this id is finished.
+    Done { id: u32 },
+    Lost,
+    Watching { on: bool },
+}
+
+/// The window's side of the channel: puts one note into the tree. `epoch`
+/// is the tree's own number, and notes meant for an older tree are dropped.
+/// New folders that nobody reads yet are added to `wanted`: the window
+/// asks for them.
+pub fn Tree.take(mut tree: Tree, move note: Note, epoch: u32, mut wanted: Vec<u32>) -> Took {
+    match move note {
+        .Found { epoch: theirs, anchor, listing } => {
+            if theirs != epoch { return .Nothing }
+            if anchor != NONE { tree.expect(listing.ticket, anchor) }
+            tree.merge(listing, mut wanted)
+            .Changed
+        }
+        .Changed { epoch: theirs, path, listing } => {
+            if theirs != epoch { return .Nothing }
+            let .Some(folder) = tree.find(path) else { return .Nothing }
+            // A folder still waiting for its first listing gets the change
+            // with that listing, which is made after this one.
+            if !tree.is_dir(folder) || tree.has(folder, PENDING | HELD | CLOUD | AWAY) { return .Nothing }
+            // A listing made for a change has no number: lend it number 0.
+            tree.expect(0, folder)
+            tree.merge(listing, mut wanted)
+            .Changed
+        }
+        .Done { epoch: theirs, id } => if theirs == epoch { .Done { id } } else { .Nothing },
+        .Lost => .Lost,
+        .Watching { on } => .Watching { on },
+    }
+}
