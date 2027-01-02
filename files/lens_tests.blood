@@ -27,9 +27,9 @@ fn fill(mut tree: Tree, mut ticket: u32, folder: str, things: [(str, u64)]) {
     tree.merge(listing, mut wanted)
     // Nobody reads the made-up folders: mark them read and empty.
     let none: Vec<u32> = []
-    for folder in wanted {
+    for inner in wanted {
         ticket += 1
-        tree.expect(ticket, folder)
+        tree.expect(ticket, inner)
         tree.merge(Listing.empty(ticket, .Read), mut none)
     }
 }

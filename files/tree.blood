@@ -227,14 +227,19 @@ pub const HIGH_TICKETS: u32 = 0x80000000
 /// Says which entry the scanner's number `ticket` means.
 fn Tree.set_ticket(mut tree: Tree, ticket: u32, e: u32) {
     if ticket >= HIGH_TICKETS {
-        let at = (ticket - HIGH_TICKETS).to_u64()
-        if tree.high_tickets.len() <= at { tree.high_tickets.reserve(at + 1 - tree.high_tickets.len()) }
-        while tree.high_tickets.len() <= at { tree.high_tickets.push(NONE) }
-        tree.high_tickets[at] = e
-        return
+        set_at(mut tree.high_tickets, (ticket - HIGH_TICKETS).to_u64(), e)
+    } else {
+        set_at(mut tree.tickets, ticket.to_u64(), e)
     }
-    while tree.tickets.len() <= ticket.to_u64() { tree.tickets.push(NONE) }
-    tree.tickets[ticket.to_u64()] = e
+}
+
+/// Sets `table[at]`, making the table longer with NONE when it is too short.
+fn set_at(mut table: Vec<u32>, at: u64, e: u32) {
+    if table.len() <= at {
+        table.reserve(at + 1 - table.len())
+        for _ in table.len()..=at { table.push(NONE) }
+    }
+    table[at] = e
 }
 
 /// The entry a listing is for, or NONE when that folder is gone.

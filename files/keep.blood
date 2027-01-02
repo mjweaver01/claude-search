@@ -170,7 +170,8 @@ fn Keeper.read_a_step(mut keeper: Keeper, notes: std.sync.Channel<Note>) -> bool
     }
     if !more || keeper.waiting[0].scan.is_done() {
         let _ = notes.send(Note.Done { epoch, id: keeper.waiting[0].id })
-        let _ = try keeper.waiting.remove(0)
+        // There is a first one: `waiting` was not empty above.
+        let _ = keeper.waiting.remove(0) catch { std.NotFound { .. } => return true }
     }
     true
 }

@@ -279,7 +279,7 @@ fn live(root: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, blood_search.
         while files.busy() {
             let took = blood_search.window.carry(mut files, asks, gate_asks, notes)
             turns += 1
-            if !took.more { let _ = try std.tasks.sleep(std.time.millis(5)) }
+            if !took.more { std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => break } }
         }
         say("live: ${files.tree.len()} items, first answer after ${blood_search.window.millis(files.first_ns)} ms, read in ${blood_search.window.millis(files.home_ns)} ms, all in ${blood_search.window.millis(std.perf.now_ns() - started)} ms, $turns turns, ${files.tree.refused} not read")
         std.sync.Channel.close(asks)

@@ -174,16 +174,20 @@ pub fn is_cloud(path: str) -> bool needs { std.os.Libc } {
     cloud
 }
 
+/// What kind of thing a listing found. Sockets and the like count as files.
+@derive(Copy, Eq, Show)
+pub enum What { File, Folder, Link }
+
 /// The flags that say what a thing is, from what the kernel said about it.
 /// A folder whose file flags have SF_DATALESS is kept in iCloud: it gets
 /// CLOUD, and the scanner never opens a folder with CLOUD.
-pub fn nature(is_dir: bool, is_link: bool, links: u64, file_flags: u32, mount: u32) -> u16 {
-    if is_dir {
+pub fn nature(what: What, links: u64, file_flags: u32, mount: u32) -> u16 {
+    if what is .Folder {
         if (file_flags & SF_DATALESS) != 0 { return DIR | CLOUD }
         if (mount & MOUNT_POINT) != 0 { return DIR | AWAY }
         return DIR
     }
-    let flags: u16 = if is_link { LINK } else { 0 }
+    let flags: u16 = if what is .Link { LINK } else { 0 }
     if links > 1 { flags | HARD } else { flags }
 }
 
@@ -243,7 +247,8 @@ fn read_open_folder(dir: std.os.DirFd, disk_id: u64, mut buf: std.bytes.Bytes, m
                             found.flags |= UNREAD
                         }
                     }
-                    found.flags |= nature(kind is .Dir, kind is .Symlink, links, file_flags, mnt_status)
+                    let what: What = if kind is .Dir { .Folder } else if kind is .Symlink { .Link } else { .File }
+                    found.flags |= nature(what, links, file_flags, mnt_status)
                     if kind is .Dir { found.len = 0 }
                     listing.names.push_bytes(raw[noff..noff + raw_len])
                     listing.found.push(found)

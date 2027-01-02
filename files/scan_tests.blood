@@ -247,13 +247,13 @@ test "a folder that arrives with things in it is read all the way down, and one 
 }
 
 test "a file's flags say when a folder is kept in iCloud" {
-    assert nature(true, false, 1, SF_DATALESS, 0) == DIR | CLOUD
-    assert nature(true, false, 1, SF_DATALESS | 0x20, 1) == DIR | CLOUD
-    assert nature(true, false, 1, 0, 1) == DIR | AWAY
-    assert nature(true, false, 1, 0, 0) == DIR
-    assert nature(false, false, 1, SF_DATALESS, 0) == 0
-    assert nature(false, true, 1, 0, 0) == LINK
-    assert nature(false, false, 3, 0, 0) == HARD
+    assert nature(.Folder, 1, SF_DATALESS, 0) == DIR | CLOUD
+    assert nature(.Folder, 1, SF_DATALESS | 0x20, 1) == DIR | CLOUD
+    assert nature(.Folder, 1, 0, 1) == DIR | AWAY
+    assert nature(.Folder, 1, 0, 0) == DIR
+    assert nature(.File, 1, SF_DATALESS, 0) == 0
+    assert nature(.Link, 1, 0, 0) == LINK
+    assert nature(.File, 3, 0, 0) == HARD
 }
 
 test "a folder kept in iCloud is never opened" {
@@ -270,8 +270,8 @@ test "a folder kept in iCloud is never opened" {
         make("$root/plain/file", 222)?
         let listing = Listing.empty(1, .Read)
         listing.names.push_str("cloudyplain")
-        listing.found.push(Found { name_at: 0, name_len: 6, flags: nature(true, false, 1, SF_DATALESS, 0), disk: 0, len: 0, mtime: 0, ino: 1 })
-        listing.found.push(Found { name_at: 6, name_len: 5, flags: nature(true, false, 1, 0, 0), disk: 0, len: 0, mtime: 0, ino: 2 })
+        listing.found.push(Found { name_at: 0, name_len: 6, flags: nature(.Folder, 1, SF_DATALESS, 0), disk: 0, len: 0, mtime: 0, ino: 1 })
+        listing.found.push(Found { name_at: 6, name_len: 5, flags: nature(.Folder, 1, 0, 0), disk: 0, len: 0, mtime: 0, ino: 2 })
 
         let tree = Tree.new(root.clone())
         tree.expect(1, 0)

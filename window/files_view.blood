@@ -554,14 +554,15 @@ fn heading(state: State, mut v: ui.View<Msg>, label: str, column: blood_search.f
     let justify: ui.Justify = if column is .Name { .Start } else { .End }
     v.row(label, ui.Box { w, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify, style }) { mut v =>
         v.on_click(Msg.SortBy { column })
-        v.text("label", heading_text(label, mine, lens.flipped), style)
+        v.text("label", heading_text(label, if mine { .Some(lens.flipped) } else { .None }), style)
     }
 }
 
 /// "Size ▾" for the column that sorts, with the mark turned when the
-/// order is.
-pub fn heading_text(label: str, mine: bool, flipped: bool) -> str {
-    if !mine { return label.clone() }
+/// order is. `sorts` is none for the other columns, else whether the order
+/// is turned round.
+pub fn heading_text(label: str, sorts: Option<bool>) -> str {
+    let .Some(flipped) = sorts else { return label.clone() }
     if flipped { "$label ▴" } else { "$label ▾" }
 }
 

@@ -235,9 +235,9 @@ test "a click on a heading sorts by it, a second click turns the order round" {
     assert fake.names()[0] == "big.mov"
     fake.send(.SortBy { column: .Size })
     assert fake.names()[5] == "big.mov"
-    assert heading_text("Size", true, true) == "Size ▴"
-    assert heading_text("Size", true, false) == "Size ▾"
-    assert heading_text("Name", false, false) == "Name"
+    assert heading_text("Size", .Some(true)) == "Size ▴"
+    assert heading_text("Size", .Some(false)) == "Size ▾"
+    assert heading_text("Name", .None) == "Name"
 }
 
 test "Return on a file, Cmd+Return and Cmd+C leave work for the main loop and touch nothing" {
