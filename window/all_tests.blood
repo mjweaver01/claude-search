@@ -1,0 +1,153 @@
+namespace blood_search.window
+
+// The list of both: the made-up home folder of `Fake.files` and made-up
+// sessions, searched from one box.
+
+/// The Files window of `Fake.files_read`, with three made-up sessions read
+/// as well, switched to the list of both.
+fn Fake.both() -> Fake {
+    let fake = Fake.files_read()
+    fake.state.corpus = corpus_of([
+        said("d1", "2026-12-29", "demo", "run the demo again"),
+        said("d2", "2026-12-30", "demo", "the log is too long"),
+        said("e1", "2026-12-30", "elsewhere", "a demo of the parser"),
+    ])
+    fake.send(.Loaded { took_ns: 1500000 })
+    fake.send(.Side { side: .All })
+    fake.frame()
+    fake
+}
+
+/// What each row is and says: "file big.mov", "claude run the demo again".
+fn Fake.mixed(fake: Fake) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in fake.state.all.rows {
+        if row.session {
+            let cut = cut_of(fake.state, row.at.to_u64())
+            out.push("claude ${cut.before}${cut.word}${cut.after}")
+        } else {
+            out.push("${kind_word(fake.state, row)} ${shown_name(fake.state.files.tree, row.at)}")
+        }
+    }
+    out
+}
+
+test "the box is split between the two searches" {
+    let parts = split_box("demo parser")
+    assert parts.files == "demo parser" && parts.claude == "demo parser"
+    assert !parts.no_files && !parts.no_claude
+    // A size is for files alone, and so only files can pass it.
+    parts = split_box("demo >1gb")
+    assert parts.files == "demo >1gb" && parts.claude == "demo" && parts.no_claude && !parts.no_files
+    // Who wrote a message is for sessions alone.
+    parts = split_box("by:me demo")
+    assert parts.files == "demo" && parts.claude == "by:me demo" && parts.no_files && !parts.no_claude
+    // A place is a folder for files and a repo for sessions.
+    parts = split_box("in:demo log")
+    assert parts.files == "in:demo log" && parts.claude == "repo:demo log"
+    // A date is the same word for both.
+    parts = split_box("since:2026-12-30")
+    assert parts.files == "since:2026-12-30" && parts.claude == "since:2026-12-30"
+    parts = split_box("type:claude demo")
+    assert parts.no_files && !parts.no_claude
+    parts = split_box("type:folders demo")
+    assert parts.no_claude && !parts.no_files
+}
+
+test "one box finds files, folders and sessions, newest first" {
+    let fake = Fake.both()
+    // Nothing is listed until something is asked for.
+    assert fake.state.all.rows.is_empty()
+    assert all_empty_text(fake.state).starts_with("Type to find files")
+    fake.send(.Typed { text: "demo" })
+    // The sessions are from December 2026; the made-up files have no date.
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again", "folder demo/", "file old-demo.zip"]
+    assert all_footer(fake.state) == "2 files and folders · 2 in Claude sessions"
+    fake.frame()
+    assert fake.shows(ui.key("root").child("all"))
+    // The Files side shows the same files for the same box, biggest first.
+    fake.send(.Side { side: .Files })
+    assert fake.state.box == "demo"
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    fake.send(.Side { side: .All })
+    assert fake.mixed().len() == 4
+}
+
+test "sorted by size the files come first and the sessions after them" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    fake.send(.SortBy { column: .Size })
+    assert fake.mixed() == ["folder demo/", "file old-demo.zip", "claude a demo of the parser", "claude run the demo again"]
+    // The Files side keeps its own order.
+    fake.send(.Side { side: .Files })
+    assert fake.state.files.lens.column is .Size
+    fake.send(.Side { side: .All })
+    assert fake.state.files.lens.column is .Size
+}
+
+test "filters narrow the list of both" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo type:claude" })
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again"]
+    fake.send(.Typed { text: "demo type:folders" })
+    assert fake.mixed() == ["folder demo/"]
+    fake.send(.Typed { text: "demo >100mb" })
+    assert fake.mixed() == ["folder demo/", "file old-demo.zip"]
+    fake.send(.Typed { text: "demo by:me" })
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again"]
+    // A place: the folder for files, the repo for sessions.
+    fake.send(.Typed { text: "in:demo log" })
+    assert fake.mixed() == ["claude the log is too long", "file build.log"]
+    fake.send(.Typed { text: "since:2026-12-30 demo" })
+    assert fake.mixed() == ["claude a demo of the parser"]
+    fake.send(.Typed { text: "zzz" })
+    assert fake.mixed().is_empty() && all_empty_text(fake.state) == "Nothing matches."
+}
+
+test "Return does what each kind of row does" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    // A session: the command that resumes it.
+    fake.send(.Move { by: 1 })
+    fake.send(.OpenRow)
+    assert fake.state.copy == "cd /tmp/demo && claude --resume s-1"
+    assert fake.state.files.open == ""
+    fake.state.copy = ""
+    // A file: opened.
+    fake.send(.Move { by: 2 })
+    fake.send(.OpenRow)
+    assert fake.state.files.open == "/home/me/Projects/old-demo.zip"
+    assert fake.state.copy == ""
+    fake.state.files.open = ""
+    // Cmd+Return shows a file in Finder and says why it cannot show a session.
+    fake.send(.Reveal)
+    assert fake.state.files.reveal == "/home/me/Projects/old-demo.zip"
+    fake.send(.Move { by: -3 })
+    fake.send(.Reveal)
+    assert fake.state.notice.starts_with("A session is not a file")
+    // A folder: gone into on the Files side, with its sizes.
+    fake.send(.Move { by: 2 })
+    fake.send(.OpenRow)
+    assert fake.state.side is .Files && fake.state.box == ""
+    assert fake.names() == ["build.log", "main.blood"]
+}
+
+test "the selection stays on its row when folders are still being read" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    fake.send(.Move { by: 3 })
+    assert fake.mixed()[fake.state.all.selected] == "file old-demo.zip"
+    fake.send(.Grew)
+    assert fake.mixed()[fake.state.all.selected] == "file old-demo.zip"
+}
+
+test "Cmd+3 shows the list of both and the switch has three sides" {
+    let fake = Fake.files_read()
+    fake.input(.Key { key: .Char { ch: '3' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.side is .All
+    fake.input(.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.side is .Claude
+    fake.input(.Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.side is .Files
+    assert box_hint(.All) == "Search files and Claude sessions together"
+}

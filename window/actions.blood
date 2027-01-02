@@ -7,11 +7,11 @@ namespace blood_search.window
 /// Changes the state for one message. It reads no files and asks for no
 /// services, so the tests can call it without a window.
 pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    // What belongs to neither side or to both comes first.
+    // What belongs to every side comes first: the switch, the box and the
+    // chips that write into it, and what the main loop reports.
     let rest = match move msg {
-        .Side { files } => {
-            state.on_files = files
-            state.notice = ""
+        .Side { side } => {
+            show_side(mut state, side)
             cmds.focus(box_id())
             return
         }
@@ -20,32 +20,122 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             return
         }
         .Grew => {
-            state.files.show()
+            if !(state.side is .Claude) { state.files.show() }
+            if state.side is .All { mix(mut state, true) }
             return
         }
         .Opened { problem } => {
             state.notice = problem
             return
         }
+        .Typed { text } => {
+            set_box(mut state, move text)
+            return
+        }
+        .Toggle { prefix, value } => {
+            set_box(mut state, toggled(state.box, prefix, value))
+            cmds.focus(box_id())
+            return
+        }
+        .ClearFilters => {
+            set_box(mut state, without_filters(state.box))
+            cmds.focus(box_id())
+            return
+        }
+        .OnlySize { word } => {
+            set_box(mut state, blood_search.files.with_size(state.box, word))
+            cmds.focus(box_id())
+            return
+        }
+        .OnlyKind { kind } => {
+            let token = match kind {
+                .All => "",
+                .Files => "type:files",
+                .Folders => "type:folders",
+            }
+            set_box(mut state, with_word(state.box, "type:", token))
+            cmds.focus(box_id())
+            return
+        }
+        .Escape => {
+            if state.box.is_empty() { cmds.quit() } else { set_box(mut state, "") }
+            return
+        }
         other => other,
     }
-    // The Files side takes its messages. The rest are the Claude side's.
-    let mine = if state.on_files {
-        let .Some(left) = on_files(mut state, move rest, mut cmds) else { return }
-        left
-    } else {
-        rest
+    // Then the shown side takes its messages. What is left over is the
+    // Claude side's, whichever side is shown: sessions are read and kept
+    // up to date behind the other two.
+    let mine = match state.side {
+        .Files => {
+            let .Some(left) = on_files(mut state, move rest, mut cmds) else { return }
+            left
+        }
+        .All => {
+            let .Some(not_all) = on_all(mut state, move rest, mut cmds) else { return }
+            let .Some(left) = on_files(mut state, move not_all, mut cmds) else {
+                mix(mut state, false)
+                return
+            }
+            left
+        }
+        .Claude => rest,
     }
+    on_claude(mut state, move mine, mut cmds)
+    if state.side is .All { mix(mut state, true) }
+}
+
+/// Puts `text` in the box and shows what it finds, from the top.
+pub fn set_box(mut state: State, move text: str) {
+    state.parts = split_box(text)
+    state.box = text
+    state.query = state.parts.claude.clone()
+    state.files.lens.query = state.parts.files.clone()
+    state.notice = ""
+    renew(mut state)
+}
+
+/// Works out what the shown side shows, from the top. The other sides are
+/// worked out when they are switched to.
+fn renew(mut state: State) {
+    match state.side {
+        .Files => state.files.show_from_top(),
+        .Claude => search(mut state),
+        .All => {
+            search(mut state)
+            state.files.show_from_top()
+            mix(mut state, false)
+        }
+    }
+}
+
+/// Switches to `side`. The list of both sorts newest first until a heading
+/// is clicked, the Files side biggest first: each keeps its own order.
+fn show_side(mut state: State, side: Side) {
+    if state.side == side { return }
+    let lens_order = Order { column: state.files.lens.column, flipped: state.files.lens.flipped }
+    if state.side is .All {
+        state.files.lens.column = state.all.files_order.column
+        state.files.lens.flipped = state.all.files_order.flipped
+        state.all.order = lens_order
+    }
+    if side is .All {
+        state.all.files_order = lens_order
+        state.files.lens.column = state.all.order.column
+        state.files.lens.flipped = state.all.order.flipped
+    }
+    state.side = side
+    state.notice = ""
+    renew(mut state)
+}
+
+/// The Claude side's messages.
+fn on_claude(mut state: State, move mine: Msg, mut cmds: ui.Cmds<Msg>) {
     match move mine {
         .Started => {
             cmds.focus(box_id())
             state.reload = true
             state.files.start(std.perf.now_ns())
-        }
-        .Typed { text } => {
-            state.query = text
-            state.notice = ""
-            search(mut state)
         }
         .Wheel { dy } => { let _ = state.list.scroll_by(dy) }
         .Resized { height } => {
@@ -68,15 +158,6 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Copy => copy(mut state),
         .Copied { ok } => state.notice = if ok { "Copied" } else { "Could not reach the clipboard" },
-        .Escape => {
-            if state.query.is_empty() {
-                cmds.quit()
-            } else {
-                state.query = ""
-                state.notice = ""
-                search(mut state)
-            }
-        }
         .Reload => {
             state.notice = "Reading sessions…"
             state.reload = true
@@ -92,18 +173,6 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Look => { if state.ready { state.look = true } }
         .Refreshed { anchor } => refresh(mut state, anchor),
         .Today { day } => state.today = day,
-        .Toggle { prefix, value } => {
-            state.query = toggled(state.query, prefix, value)
-            state.notice = ""
-            search(mut state)
-            cmds.focus(box_id())
-        }
-        .ClearFilters => {
-            state.query = without_filters(state.query)
-            state.notice = ""
-            search(mut state)
-            cmds.focus(box_id())
-        }
         .Hover { bar } => state.hover = bar,
         .Bar { bar } => {
             // The newest result in that bar, when the bar has one.
@@ -119,7 +188,7 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.pinned = true
         }
         // Files messages that arrive while the Claude side is shown, and
-        // the ones handled above.
+        // the ones handled before this.
         _ => {}
     }
 }
@@ -137,6 +206,7 @@ fn fit(mut state: State) {
     state.list.view = ui.engine.height_units(state.view_h)
     reveal(mut state)
     state.files.fit(state.window_h, top_pad(state))
+    fit_all(mut state)
 }
 
 /// The search box, named by the keys on the way down to it.

@@ -67,9 +67,21 @@ fn draw_file_chips(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
         chip(mut v, "100mb", "100 MB+", if asked.over == SIZE_100_MB && open_top { lit } else { off }, Msg.OnlySize { word: ">100mb" })
         chip(mut v, "1gb", "1 GB+", if asked.over == SIZE_1_GB && open_top { lit } else { off }, Msg.OnlySize { word: ">1gb" })
         v.spacer("between", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
-        chip(mut v, "all", "All", if files.lens.kind is .All { lit } else { off }, Msg.OnlyKind { kind: .All })
-        chip(mut v, "files", "Files", if files.lens.kind is .Files { lit } else { off }, Msg.OnlyKind { kind: .Files })
-        chip(mut v, "folders", "Folders", if files.lens.kind is .Folders { lit } else { off }, Msg.OnlyKind { kind: .Folders })
+        chip(mut v, "all", "All", if asked.kind is .All && !asked.nothing { lit } else { off }, Msg.OnlyKind { kind: .All })
+        chip(mut v, "files", "Files", if asked.kind is .Files { lit } else { off }, Msg.OnlyKind { kind: .Files })
+        chip(mut v, "folders", "Folders", if asked.kind is .Folders { lit } else { off }, Msg.OnlyKind { kind: .Folders })
+        // Sessions are a kind only where they are listed.
+        if state.side is .All { chip(mut v, "claude", "Claude", if asked.nothing { lit } else { off }, Msg.Toggle { prefix: "type:", value: "claude" }) }
+        // The date chips need today's date, which the main loop looks up.
+        if state.today > 0 {
+            v.spacer("before dates", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+            let since = since_day(state.box)
+            for days in SINCE_CHIPS {
+                let from = state.today - days + 1
+                let style = if since is .Some(day) && day == from { lit } else { off }
+                chip(mut v, "since $days", "Last $days days", style, Msg.Toggle { prefix: "since:", value: date_of(from) })
+            }
+        }
         v.space()
         if files.behind_button > 0 && !files.busy() {
             chip(mut v, "held", "Read other apps' data: ${blood_search.files.count_text(files.behind_button)} folders, macOS may ask for each", off, Msg.ReadHeld)

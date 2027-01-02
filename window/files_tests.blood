@@ -113,7 +113,7 @@ test "the window opens on Files and asks for the home folder, holding back what 
     let fake = Fake { state: State.at("/made-up", "/home/me"), scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
     fake.frame()
     fake.send(.Started)
-    assert fake.state.on_files
+    assert fake.state.side is .Files
     assert fake.state.files.busy()
     assert fake.state.files.to_keeper.len() == 1
     let .Read { path, hold, anchor, .. } = fake.state.files.to_keeper[0] else {
@@ -197,7 +197,7 @@ test "a size typed in the box and the size buttons are the same filter" {
     fake.send(.Typed { text: ">100mb" })
     assert fake.names() == ["big.mov", "Projects/", "demo/", "build.log", "old-demo.zip"]
     fake.send(.OnlySize { word: ">1gb" })
-    assert fake.state.files.lens.query == ">1gb "
+    assert fake.state.box == ">1gb "
     assert fake.names() == ["big.mov"]
     fake.send(.Typed { text: ">1gb <10mb" })
     assert fake.names().is_empty()
@@ -216,9 +216,12 @@ test "the kind buttons keep files or folders" {
     assert fake.names() == ["Projects/", "Pictures/", "Documents/", "Library/"]
     fake.send(.OnlyKind { kind: .Files })
     assert fake.names() == ["big.mov", "notes.txt"]
-    fake.send(.Typed { text: "o" })
+    // The button writes the kind in the box, where it can be typed too.
+    assert fake.state.box == "type:files "
+    fake.send(.Typed { text: "type:files o" })
     assert fake.names() == ["big.mov", "build.log", "old-demo.zip", "main.blood", "notes.txt"]
     fake.send(.OnlyKind { kind: .All })
+    assert fake.state.box == "o"
     fake.send(.Typed { text: "" })
     assert fake.names().len() == 6
 }
@@ -390,24 +393,21 @@ test "Cmd+R on the Files side reads the home folder again" {
     assert !fake.state.reload
 }
 
-test "the switch changes sides and each side keeps its own box" {
+test "the switch changes sides and the one box keeps its text" {
     let fake = Fake.files()
     fake.send(.Typed { text: "demo" })
-    fake.send(.Side { files: false })
-    assert !fake.state.on_files
-    assert fake.state.query == ""
+    fake.send(.Side { side: .Claude })
+    assert fake.state.side is .Claude
+    assert fake.state.box == "demo" && fake.state.query == "demo"
     fake.frame()
-    fake.send(.Typed { text: "parser" })
-    assert fake.state.query == "parser"
-    assert fake.state.files.lens.query == "demo"
     assert fake.scene.focused() == box_id()
     // What was read while the Claude side is shown still goes in the tree.
     fake.done(2000000000)
     fake.send(.Grew)
-    fake.send(.Side { files: true })
+    fake.send(.Side { side: .Files })
     fake.frame()
     assert fake.names() == ["demo/", "old-demo.zip"]
-    assert fake.state.query == "parser"
+    assert fake.state.box == "demo"
 }
 
 test "the timer runs only while something is being read" {

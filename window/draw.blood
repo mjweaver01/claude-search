@@ -16,15 +16,14 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
     let pad = ui.Insets { left: 12.0, top: top_pad(state), right: 12.0, bottom: 12.0, specified: true }
     let root = v.style(ui.Style { bg: .Some(theme.bg), pad })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
-        // The switch and the box share the top line. Both sides use the
-        // same box, each with its own text in it.
+        // The switch and the box share the top line. There is one box and
+        // one text in it, whichever side is shown.
         v.row("bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
             draw_switch(state, theme, mut v)
-            if state.on_files {
-                v.field("q", "Search names, or a size: >1gb", state.files.lens.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
+            v.field("q", box_hint(state.side), state.box, ui.FieldSpec {}) { move text => Msg.Typed { text } }
+            if !(state.side is .Claude) {
                 files_keys(state, mut v)
             } else {
-                v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
                 // `on_key` right after the field wins over the field's own
                 // keys, so Up and Down move the selection and the cursor
                 // stays in the box.
@@ -36,8 +35,10 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
                 v.on_key(.Escape, ui.Mods {}, Msg.Escape)
             }
         }
-        if state.on_files {
+        if state.side is .Files {
             draw_files(state, theme, mut v)
+        } else if state.side is .All {
+            draw_all(state, theme, mut v)
         } else {
             draw_filters(state, theme, mut v)
             draw_chart(state, theme, mut v)
@@ -48,28 +49,39 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
             draw_footer(state, theme, mut v)
         }
     }
-    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.Side { files: true })
-    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.Side { files: false })
+    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.Side { side: .Files })
+    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.Side { side: .Claude })
+    v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, Msg.Side { side: .All })
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
     v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.FlipTheme)
 }
 
-/// The switch between the two sides: two words in one rounded box, the
-/// shown side's word lit.
+/// What the empty box says, for each side.
+pub fn box_hint(side: Side) -> str {
+    match side {
+        .Files => "Search names, or a size: >1gb",
+        .Claude => "Search what you and Claude wrote",
+        .All => "Search files and Claude sessions together",
+    }
+}
+
+/// The switch between the sides: three words in one rounded box, the shown
+/// side's word lit.
 fn draw_switch(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     let frame = v.style(ui.Style { radius: 8.0, border: .Some(theme.border), border_w: 1.0, pad: ui.Insets.all(2.0) })
     let base = ui.Style { radius: 6.0, font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
     let off = v.style(base)
     let lit = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), ..base })
     v.row("side", ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: 30.0 }, gap: 2.0, style: frame }) { mut v =>
-        side(mut v, "Files", if state.on_files { lit } else { off }, true)
-        side(mut v, "Claude", if state.on_files { off } else { lit }, false)
+        side(mut v, "Files", if state.side is .Files { lit } else { off }, .Files)
+        side(mut v, "Claude", if state.side is .Claude { lit } else { off }, .Claude)
+        side(mut v, "Both", if state.side is .All { lit } else { off }, .All)
     }
 }
 
-fn side(mut v: ui.View<Msg>, label: str, style: ui.StyleId, files: bool) {
+fn side(mut v: ui.View<Msg>, label: str, style: ui.StyleId, side: Side) {
     v.row(label, ui.Box { h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
-        v.on_click(Msg.Side { files })
+        v.on_click(Msg.Side { side })
         v.text("label", label, style)
     }
 }

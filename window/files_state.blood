@@ -367,26 +367,11 @@ pub fn Files.fit(mut files: Files, window_h: f32, top: f32) {
     files.reveal_row()
 }
 
-/// Return: into a folder, or leave a file's path for the main loop to open.
-fn Files.open_row(mut files: Files) {
-    let .Some(entry) = files.chosen() else { return }
-    if files.tree.is_dir(entry) {
-        files.lens.enter(files.tree, entry)
-        files.show_from_top()
-    } else {
-        files.open = files.tree.path(entry)
-    }
-}
-
 /// Changes the Files side for one message. Gives the message back when it
-/// is not one for this side.
+/// is not one for this side. The box and the chips are handled before this,
+/// in `on`, because every side has them.
 pub fn on_files(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Msg> {
     match move msg {
-        .Typed { text } => {
-            state.files.lens.query = text
-            state.notice = ""
-            state.files.show_from_top()
-        }
         .Wheel { dy } => { let _ = state.files.list.scroll_by(dy) }
         .Move { by } => {
             state.notice = ""
@@ -397,15 +382,6 @@ pub fn on_files(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Opti
             state.files.select(row.to_i64())
             cmds.focus(box_id())
         }
-        .Escape => {
-            if state.files.lens.query.is_empty() {
-                cmds.quit()
-            } else {
-                state.files.lens.query = ""
-                state.notice = ""
-                state.files.show_from_top()
-            }
-        }
         .Reload => {
             state.notice = ""
             state.files.fresh_reads = 0
@@ -413,7 +389,15 @@ pub fn on_files(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Opti
         }
         .OpenRow => {
             state.notice = ""
-            state.files.open_row()
+            let .Some(entry) = state.files.chosen() else { return .None }
+            if state.files.tree.is_dir(entry) {
+                // Going into a folder found by a search ends the search:
+                // the box is cleared and the folder is listed.
+                state.files.lens.here = entry
+                set_box(mut state, "")
+            } else {
+                state.files.open = state.files.tree.path(entry)
+            }
         }
         .Up => {
             // Leaving a folder puts the selection on it.
@@ -432,16 +416,6 @@ pub fn on_files(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Opti
         }
         .SortBy { column } => {
             state.files.lens.sort_by(state.files.tree, column)
-            state.files.show_from_top()
-            cmds.focus(box_id())
-        }
-        .OnlyKind { kind } => {
-            state.files.lens.kind = kind
-            state.files.show_from_top()
-            cmds.focus(box_id())
-        }
-        .OnlySize { word } => {
-            state.files.lens.query = blood_search.files.with_size(state.files.lens.query, word)
             state.files.show_from_top()
             cmds.focus(box_id())
         }

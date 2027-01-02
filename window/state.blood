@@ -14,7 +14,7 @@ const WINDOW_H: f32 = 680.0
 const RESULTS_W: f32 = 460.0
 
 /// The width of the Files / Claude switch left of the box.
-const SWITCH_W: f32 = 150.0
+const SWITCH_W: f32 = 200.0
 
 /// Everything above and below the list: 12 padding, the 34 box, two gaps of
 /// 8, the 16 footer, 12 padding. The list's height is the window's less this:
@@ -68,6 +68,11 @@ const LINE_W: f32 = 4000.0
 @derive(Copy, Eq, Show)
 pub enum Win { Main }
 
+/// What the window shows under the box: folders with their sizes, Claude
+/// sessions with their chart, or both kinds of result in one list.
+@derive(Copy, Eq, Show)
+pub enum Side { Files, Claude, All }
+
 @derive(Eq, Show)
 pub enum Msg {
     /// The window is open: put the cursor in the box and read the sessions.
@@ -116,9 +121,9 @@ pub enum Msg {
     /// The main loop measured how far the Mac's title bar reaches down
     /// into the window. It is 0 in full screen.
     Titlebar { top: f32 },
-    /// Cmd+1 and Cmd+2, or a click on the switch: show the Files side or
-    /// the Claude side.
-    Side { files: bool },
+    /// Cmd+1, Cmd+2 and Cmd+3, or a click on the switch: show Files,
+    /// Claude, or both in one list.
+    Side { side: Side },
     /// The Files timer while something is being read. It only gives the
     /// main loop a turn, and the loop takes in what was read.
     Tick,
@@ -192,8 +197,15 @@ pub struct State {
     pinned: bool = false,
     /// Which side is shown, and everything the Files side remembers
     /// (files_state.blood).
-    on_files: bool = true,
+    side: Side = .Files,
     files: Files,
+    /// The text in the box. There is one box for all three sides: `parts`
+    /// is that text split into what the Claude search reads (`query`) and
+    /// what the files search reads (`files.lens.query`).
+    box: str = "",
+    parts: Parts = Parts {},
+    /// The list that holds files and sessions together (all.blood).
+    all: All = All {},
 }
 
 pub fn State.new(move claude_dir: str) -> State {

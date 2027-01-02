@@ -1,0 +1,331 @@
+namespace blood_search.window
+
+// Files and Claude sessions in one list. Nothing is searched here: the
+// files search has already left its rows in `files.lens.rows` and the
+// Claude search its matches in `hits`. `mix` puts the two lists into one
+// order, and the rest draws that list and acts on a row.
+
+/// One row of the list: a file or folder, or a match in a session.
+@derive(Copy, Eq, Show)
+pub struct Mixed {
+    session: bool,
+    /// The entry in the files tree, or the index into `state.hits`.
+    at: u32,
+}
+
+/// A column to sort by, and which way.
+@derive(Copy, Eq, Show)
+pub struct Order { column: blood_search.files.Column = .Size, flipped: bool = false }
+
+pub struct All {
+    /// The rows, in order: at most `blood_search.files.ROW_LIMIT`.
+    rows: Vec<Mixed> = [],
+    /// How many of each there are in all.
+    files_found: u64 = 0,
+    sessions_found: u64 = 0,
+    list: ui.VList = file_list(0, 0.0),
+    selected: u64 = 0,
+    /// This list's own order, newest first, and the Files side's order
+    /// while this list is shown.
+    order: Order = Order { column: .Changed },
+    files_order: Order = Order {},
+}
+
+/// True when the Claude search was asked for anything.
+fn asks_claude(state: State) -> bool {
+    !state.parts.no_claude && (!state.words.is_empty() || state.filter.any())
+}
+
+/// True when the files search was asked for anything.
+fn asks_files(state: State) -> bool {
+    !state.parts.no_files && state.files.lens.asked.deep()
+}
+
+/// Puts the files rows and the session matches into one list.
+///
+/// Sorted by date, the two lists are already in that order, so they are
+/// merged like two sorted piles of cards: take whichever top card is newer.
+/// Sorted by name, size or items, which a session does not have, the files
+/// come first in their order and the sessions after them, newest first.
+///
+/// `keep` puts the selection back on the row it was on.
+pub fn mix(mut state: State, keep: bool) {
+    let was: Option<Mixed> = if keep { state.mixed() } else { .None }
+    let offset = state.all.list.offset()
+    let limit = blood_search.files.ROW_LIMIT
+    let files: [u32] = if asks_files(state) { state.files.lens.rows } else { [] }
+    let sessions = if asks_claude(state) { state.hits.len() } else { 0 }
+    state.all.files_found = if asks_files(state) { state.files.lens.found } else { 0 }
+    state.all.sessions_found = sessions
+    let rows: Vec<Mixed> = Vec.with_capacity<Mixed>(std.num.min(files.len() + sessions, limit))
+    let flipped = state.files.lens.flipped
+    if state.files.lens.column is .Changed {
+        let f: u64 = 0
+        let s: u64 = 0
+        while rows.len() < limit && (f < files.len() || s < sessions) {
+            // The matches are newest first: turned round, take them from
+            // the far end.
+            let hit = if flipped { sessions - 1 - s } else { s }
+            let take_file = if f == files.len() {
+                false
+            } else if s == sessions {
+                true
+            } else {
+                let file_s = state.files.tree.entries[files[f].to_u64()].mtime.to_i64()
+                let session_s = state.corpus.messages[state.hits[hit].message.to_u64()].when_ms / 1000
+                if flipped { file_s <= session_s } else { file_s >= session_s }
+            }
+            if take_file {
+                rows.push(Mixed { session: false, at: files[f] })
+                f += 1
+            } else {
+                rows.push(Mixed { session: true, at: hit.to_u32() })
+                s += 1
+            }
+        }
+    } else {
+        for entry in files {
+            if rows.len() == limit { break }
+            rows.push(Mixed { session: false, at: entry })
+        }
+        for hit in 0..sessions {
+            if rows.len() == limit { break }
+            rows.push(Mixed { session: true, at: hit.to_u32() })
+        }
+    }
+    state.all.rows = rows
+    state.all.list = file_list(state.all.rows.len(), state.files.view_h)
+    state.all.selected = 0
+    if was is .Some(row) {
+        for i in 0..state.all.rows.len() {
+            if state.all.rows[i] == row {
+                state.all.selected = i
+                let _ = state.all.list.scroll_to(offset)
+                break
+            }
+        }
+    }
+}
+
+/// The selected row, when there is one.
+pub fn State.mixed(state: State) -> Option<Mixed> {
+    if state.all.selected < state.all.rows.len() { .Some(state.all.rows[state.all.selected]) } else { .None }
+}
+
+fn select_mixed(mut state: State, row: i64) {
+    if state.all.rows.is_empty() { return }
+    state.all.selected = std.num.clamp(row, 0, state.all.rows.len().to_i64() - 1).to_u64()
+    let top = state.all.selected.to_i64() * ui.engine.units(FILE_ROW_H)
+    let bottom = top + ui.engine.units(FILE_ROW_H)
+    let offset = state.all.list.offset()
+    if top < offset {
+        let _ = state.all.list.scroll_to(top)
+    } else if bottom > offset + state.all.list.view {
+        let _ = state.all.list.scroll_to(bottom - state.all.list.view)
+    }
+}
+
+/// The list's height follows the Files side's: the two have the same
+/// lines above and below.
+pub fn fit_all(mut state: State) {
+    state.all.list.view = ui.engine.height_units(state.files.view_h)
+}
+
+/// Changes the list of both for one message. Gives the message back when
+/// it is not one for this list: the headings, the path line and the button
+/// are the Files side's, and it handles them.
+pub fn on_all(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Msg> {
+    match move msg {
+        .Wheel { dy } => { let _ = state.all.list.scroll_by(dy) }
+        .Move { by } => {
+            state.notice = ""
+            select_mixed(mut state, state.all.selected.to_i64() + by)
+        }
+        .Pick { row } => {
+            state.notice = ""
+            select_mixed(mut state, row.to_i64())
+            cmds.focus(box_id())
+        }
+        .OpenRow => {
+            // Each kind of row keeps its own Return.
+            state.notice = ""
+            let .Some(row) = state.mixed() else { return .None }
+            if row.session {
+                state.selected = row.at.to_u64()
+                copy(mut state)
+            } else if state.files.tree.is_dir(row.at) {
+                // A folder is gone into on the Files side, where its sizes are.
+                state.files.lens.here = row.at
+                show_side(mut state, .Files)
+                set_box(mut state, "")
+            } else {
+                state.files.open = state.files.tree.path(row.at)
+            }
+        }
+        .Reveal => {
+            let .Some(row) = state.mixed() else { return .None }
+            if row.session {
+                state.notice = "A session is not a file: Return copies the command that resumes it"
+            } else {
+                state.files.reveal = state.files.tree.path(row.at)
+            }
+        }
+        .CopyPath => {
+            let .Some(row) = state.mixed() else { return .None }
+            if row.session {
+                state.selected = row.at.to_u64()
+                copy(mut state)
+            } else {
+                state.copy = state.files.tree.path(row.at)
+            }
+        }
+        .Reload => {
+            // Both are read again: the sessions here, the files by the
+            // Files side, which gets the message next.
+            state.reload = true
+            return .Some(.Reload)
+        }
+        other => return .Some(other),
+    }
+    .None
+}
+
+/// The list of both, under the bar with the switch and the box.
+pub fn draw_all(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    draw_trail(state, theme, mut v)
+    draw_file_chips(state, theme, mut v)
+    let quiet = v.style(ui.Style { radius: 5.0, color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    let sorted = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    v.row("headings", ui.Box { h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+        v.row("kind", ui.Box { w: .Fixed { pt: KIND_W }, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center }) { mut v =>
+            v.text("label", "Kind", quiet)
+        }
+        heading(state, mut v, "Name or line", .Name, .Fill, quiet, sorted)
+        heading(state, mut v, "Size", .Size, .Fixed { pt: SIZE_W }, quiet, sorted)
+        heading(state, mut v, "Changed", .Changed, .Fixed { pt: CHANGED_W }, quiet, sorted)
+    }
+    draw_mixed_rows(state, theme, mut v)
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let loud = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.row("footer", ui.Box { h: .Fixed { pt: FOOTER_H }, gap: 12.0, align: .Center, style: clipped }) { mut v =>
+        v.text("numbers", all_footer(state), muted)
+        v.space()
+        let said = all_notice(state)
+        if said.is_empty() {
+            v.text("why", "Return opens a file or folder, or copies the command that resumes a session", muted)
+        } else {
+            v.text("notice", said, loud)
+        }
+    }
+}
+
+/// The width of the column that says what a row is.
+const KIND_W: f32 = 62.0
+
+fn draw_mixed_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let strong = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let found = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    // What a row is, in a small box: filled for a session, outlined for a
+    // file or folder, so the two kinds tell apart without reading.
+    let kind = ui.Style { radius: 4.0, font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(5.0, 1.0) }
+    let kind_file = v.style(ui.Style { color: .Some(theme.muted), border: .Some(theme.border), border_w: 1.0, ..kind })
+    let kind_claude = v.style(ui.Style { color: .Some(theme.bg), bg: .Some(theme.accent), ..kind })
+    let row = ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
+    let resting = v.style(row)
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
+    let clipped = v.style(ui.Style { clip_children: true })
+    if state.all.rows.is_empty() {
+        v.col("no rows", ui.Box { h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.text("why", all_empty_text(state), muted)
+        }
+        return
+    }
+    let at = state.all.list.shown()
+    v.list("all", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let it = state.all.rows[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: FILE_ROW_H }, pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: if i == state.all.selected { chosen } else { resting } }) { mut v =>
+                v.on_click(Msg.Pick { row: i })
+                v.row("kind", ui.Box { w: .Fixed { pt: KIND_W }, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center }) { mut v =>
+                    v.row("box", ui.Box { w: .Hug, style: if it.session { kind_claude } else { kind_file } }) { mut v =>
+                        v.text("word", kind_word(state, it), if it.session { kind_claude } else { kind_file })
+                    }
+                }
+                v.row("what", ui.Box { h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, style: clipped }) { mut v =>
+                    v.row("line", ui.Box { w: .Fixed { pt: LINE_W }, gap: 8.0, align: .Center }) { mut v =>
+                        if it.session {
+                            let cut = cut_of(state, it.at.to_u64())
+                            v.text("who", session_who(state, it.at.to_u64()), muted)
+                            v.row("text", ui.Box { w: .Hug }) { mut v =>
+                                v.text("before", cut.before, plain)
+                                v.text("word", cut.word, found)
+                                v.text("after", cut.after, plain)
+                            }
+                        } else {
+                            v.text("name", shown_name(state.files.tree, it.at), if state.files.tree.is_dir(it.at) { strong } else { plain })
+                            let note = tag_of(state.files.tree, it.at)
+                            if !note.is_empty() { v.text("tag", note, muted) }
+                            let place = state.files.lens.where_is(state.files.tree, it.at)
+                            if !place.is_empty() { v.text("where", place, muted) }
+                        }
+                    }
+                }
+                cell(mut v, "size", if it.session { "" } else { size_cell(state.files.tree, it.at) }, SIZE_W, plain)
+                cell(mut v, "changed", mixed_date(state, it), CHANGED_W, muted)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// "claude", "folder" or "file".
+pub fn kind_word(state: State, row: Mixed) -> str {
+    if row.session { "claude" } else if state.files.tree.is_dir(row.at) { "folder" } else { "file" }
+}
+
+/// "demo-shop · me" for the session match `hit`.
+pub fn session_who(state: State, hit: u64) -> str {
+    let found = state.hits[hit]
+    let message = state.corpus.messages[found.message.to_u64()]
+    "${blood_search.repo_name(state.corpus.places[message.place.to_u64()])} · ${who_of(state.corpus.pieces[found.piece.to_u64()].who, message.source)}"
+}
+
+/// The date of a row on my clock: when a file changed, or when a message
+/// was written.
+pub fn mixed_date(state: State, row: Mixed) -> str {
+    if !row.session { return changed_cell(state.files, row.at) }
+    let message = state.corpus.messages[state.hits[row.at.to_u64()].message.to_u64()]
+    date_of(std.i64.div_floor(message.local_ms, 86400000))
+}
+
+/// What the list says when it has no rows.
+pub fn all_empty_text(state: State) -> str {
+    if state.box.is_empty() { return "Type to find files, folders and Claude sessions together. Sizes (>1gb), since:2026-12-01, in:NAME and type:files narrow it down." }
+    if !asks_files(state) && !asks_claude(state) { return "Add a word, or a filter that a file or a session can pass." }
+    "Nothing matches."
+}
+
+/// The left of the footer: how many of each kind were found.
+pub fn all_footer(state: State) -> str {
+    if state.box.is_empty() { return "${blood_search.files.count_text(state.files.tree.entries[0].items.to_u64())} items and ${state.corpus.files} ${if state.corpus.files == 1 { "session" } else { "sessions" }} to search" }
+    let files = state.all.files_found
+    let sessions = state.all.sessions_found
+    let out = "${blood_search.files.count_text(files)} ${if files == 1 { "file or folder" } else { "files and folders" }} · ${blood_search.files.count_text(sessions)} in Claude sessions"
+    if files + sessions > state.all.rows.len() { out.push(" · the first ${blood_search.files.count_text(state.all.rows.len())} shown") }
+    if state.files.busy() { out.push(" · still reading folders…") }
+    out
+}
+
+/// The right of the footer when something needs saying.
+pub fn all_notice(state: State) -> str {
+    if !state.problem.is_empty() && !state.parts.no_claude { return state.problem.clone() }
+    files_notice(state)
+}

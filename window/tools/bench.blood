@@ -40,7 +40,7 @@ fn frames(home: str, times: u64)
     runner.set_quit_policy(.Explicit)
     runner.set_idle_wait_ms(0)
     let state = blood_search.window.State.new(home.clone())
-    state.on_files = false
+    state.side = .Claude
     let _ = step(mut runner, mut state, .Started)
     state.reload = false
     state.corpus = blood_search.window.load(home, times)

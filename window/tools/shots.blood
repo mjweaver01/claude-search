@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             state.open_h = 1000.0
         }
         state.dark = !flags.contains("--light")
-        state.on_files = false
+        state.side = .Claude
         turn(mut runner, mut state)
         send(mut runner, mut state, .Started)
         state.reload = false
@@ -90,8 +90,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         send(mut runner, mut state, .Wheel { dy: 700.0 })
         shot(mut runner, mut state, out, "8-wheel")
         // The Files side, over a made-up home folder.
+        send(mut runner, mut state, .Typed { text: "" })
         state.files = blood_search.window.Files.made_up(60000)
-        send(mut runner, mut state, .Side { files: true })
+        send(mut runner, mut state, .Side { side: .Files })
         send(mut runner, mut state, .Resized { height: state.open_h })
         send(mut runner, mut state, .Grew)
         shot(mut runner, mut state, out, "f1-home")
@@ -113,6 +114,17 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         state.files.asking = blood_search.window.Gated { path: "/Users/me/Documents", label: "Documents" }
         send(mut runner, mut state, .Tick)
         shot(mut runner, mut state, out, "f5-waiting")
+        // The list of both: files and sessions from one box.
+        state.files.step = .Resting
+        send(mut runner, mut state, .Side { side: .All })
+        shot(mut runner, mut state, out, "b1-both-empty")
+        send(mut runner, mut state, .Typed { text: "json" })
+        send(mut runner, mut state, .Move { by: 1 })
+        shot(mut runner, mut state, out, "b2-both")
+        send(mut runner, mut state, .SortBy { column: .Size })
+        shot(mut runner, mut state, out, "b3-both-by-size")
+        send(mut runner, mut state, .Typed { text: "json type:claude" })
+        shot(mut runner, mut state, out, "b4-both-claude-only")
         0
     }
 }

@@ -134,8 +134,8 @@ test "sizes in the box filter, alone or with words" {
     assert names(lens, tree) == "Movie.mov"
     typed(mut lens, tree, ">big")
     assert lens.asked.problem == "a size looks like >1gb or <10mb"
-    assert read_box(">=1kb").over == 1000
-    assert read_box("<2k").under == 2000
+    assert read_box(">=1kb", 0).over == 1000
+    assert read_box("<2k", 0).under == 2000
     assert size_of("1.5gb") == .Some(1500000000)
     assert size_of("10") == .Some(10)
     assert size_of("10xb") is .None
@@ -226,6 +226,55 @@ test "a change right after a big search shows in its place without sorting every
     lens.sort_by(tree, .Size)
     assert tree.name(lens.rows[0]) == "file tiny.dat"
     assert tree.name(lens.rows[1]) == "file 0.dat"
+}
+
+test "since: keeps what changed on or after a day, by my clock" {
+    // `fill` gives each made-up file its size as its date, in seconds.
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    // 86400 * 20000 is 2024-10-04 00:00 UTC.
+    fill(mut tree, mut ticket, "/home", [("before.txt", 1727999999), ("after.txt", 1728000000), ("later.txt", 1728090000)])
+    let lens = Lens {}
+    typed(mut lens, tree, "since:2024-10-04")
+    assert lens.found == 2
+    // Two hours east of UTC the day starts two hours sooner.
+    lens.zone_s = 7200
+    typed(mut lens, tree, "since:2024-10-04 txt")
+    assert lens.found == 3
+    typed(mut lens, tree, "since:2024-10-05")
+    assert lens.found == 1
+    typed(mut lens, tree, "since:soon")
+    assert lens.asked.problem == "since: wants a date like 2026-12-31"
+}
+
+test "in: keeps what is inside a folder with that name, at any depth" {
+    let tree = made()
+    let lens = Lens {}
+    typed(mut lens, tree, "in:PHOTO")
+    let inside = lens.found
+    assert inside > 0
+    for e in lens.rows { assert tree.is_within(e, tree.find("/home/photos") ?? NONE) }
+    // The folder itself is not inside itself.
+    assert !lens.rows.contains(tree.find("/home/photos") ?? NONE)
+    typed(mut lens, tree, "in:photo in:nowhere")
+    assert lens.found == 0
+    typed(mut lens, tree, "in:code blood")
+    assert lens.found == 1
+    assert tree.name(lens.rows[0]) == "main.blood"
+}
+
+test "type: in the box keeps files or folders, or nothing for claude" {
+    let tree = made()
+    let lens = Lens {}
+    typed(mut lens, tree, "type:folders")
+    assert lens.found > 0
+    for e in lens.rows { assert tree.is_dir(e) }
+    typed(mut lens, tree, "type:files")
+    for e in lens.rows { assert !tree.is_dir(e) }
+    typed(mut lens, tree, "type:claude")
+    assert lens.rows.is_empty()
+    typed(mut lens, tree, "type:socks")
+    assert lens.asked.problem == "type: wants files, folders or claude"
 }
 
 test "a length is shown beside the space on disk only when it says something" {

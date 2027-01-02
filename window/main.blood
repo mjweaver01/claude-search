@@ -23,6 +23,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         // kept in iCloud on this program's account.
         state.files.guarded = blood_search.files.never_download()
         state.files.zone_s = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => 0 }
+        state.files.lens.zone_s = state.files.zone_s
         let open = runner.next(mut state, shell, draw, on)
         if !runner.is_open(.Main) { return 2 }
         // The Files side reads on two tasks of its own (files/keep.blood),
