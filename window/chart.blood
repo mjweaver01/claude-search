@@ -1,8 +1,8 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The numbers behind the chart strip: matches over time, one bar per day,
 // week or longer, each bar split by repo. Only counting happens here. The
-// drawing is `draw_chart` in main.blood.
+// drawing is `draw_chart` in draw.blood.
 
 /// The four repos with the most messages get a colour each. Every other repo
 /// is counted together as "other", which is series 4.
@@ -56,7 +56,7 @@ pub fn Chart.over(corpus: Corpus) -> Chart {
 pub fn Chart.keeping(corpus: Corpus, keep: [str]) -> Chart {
     let chart = Chart {}
     if corpus.messages.is_empty() { return chart }
-    let repos: Vec<str> = [claude_search.repo_name(place) for place in corpus.places]
+    let repos: Vec<str> = [blood_search.repo_name(place) for place in corpus.places]
     let tallies: Vec<Tally> = []
     let known: Map<str, u64> = Map.new()
     let tally_of: Vec<u64> = []

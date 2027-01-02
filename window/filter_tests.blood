@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // Filters: words in the box such as `by:me`, and the chips that write them.
 // Every session here is made up. `Fake`, `week` and `said` are from the
@@ -126,7 +126,7 @@ test "a click on a chip with an empty box leaves room to type" {
     let fake = Fake.open(week())
     fake.input(.Down { x: 30.0, y: CHIP_Y })
     fake.input(.Up { x: 30.0, y: CHIP_Y })
-    assert fake.state.query == "by:me "
+    assert fake.state.box == "by:me "
     fake.frame()
     fake.type_text("lexer")
     assert fake.state.query == "by:me lexer"
@@ -159,7 +159,7 @@ test "the date chips count back from today, and Clear filters shows when there i
     assert date_of(DEC_30 - 6) == "2026-12-24"
     fake.send(.Toggle { prefix: "since:", value: date_of(DEC_30 - 6) })
     fake.frame()
-    assert fake.state.query == "since:2026-12-24 "
+    assert fake.state.box == "since:2026-12-24 "
     assert fake.state.filter.since == .Some(DEC_30 - 6)
     assert fake.state.hits.len() == 14
     assert fake.shows(filters().child("clear"))

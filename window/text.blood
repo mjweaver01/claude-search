@@ -1,0 +1,172 @@
+namespace blood_search.window
+
+// Text inside files, on the window's side. The reading is done by a task
+// (files/text.blood); here the window decides what to ask it for and
+// keeps what it answers.
+//
+// Searching inside files is off until `text:on` is in the box, which the
+// "Inside files" button writes there. Then, a moment after the last key:
+//
+//   1. `Texts.step` walks the tree from the current folder and picks a
+//      few files the rules allow (`Tree.texts`).
+//   2. It hands them to the reader as one ask, and waits for the answer.
+//   3. `Texts.take` keeps each matching line, and the next few files go out.
+//
+// One small ask at a time, so a new key in the box never waits behind a
+// long list of files that no longer matter.
+
+/// One file that matches: its entry in the tree, and its first matching line.
+pub struct TextHit { entry: u32, line: blood_search.files.TextLine }
+
+/// The most files that are listed for their text.
+pub const TEXT_ROWS: u64 = 2000
+
+/// How many files go to the reader in one ask.
+const TEXT_BATCH: u64 = 64
+
+/// How many entries of the tree one turn of the main loop walks past.
+const TEXT_VISITS: u64 = 50000
+
+/// How long after the last key the reading starts: a quarter of a second,
+/// so that a word being typed is not read for letter by letter.
+pub const TEXT_WAIT_NS: u64 = 250000000
+
+/// The shortest word that is read for. A shorter one is in nearly every file.
+pub const TEXT_MIN_WORD: u64 = 3
+
+pub struct Texts {
+    /// `text:on` is in the box.
+    asked: bool = false,
+    /// The words to find, in lower case, and the `since:` date or 0.
+    words: Vec<str> = [],
+    since: u32 = 0,
+    /// Goes up with every change of the box: answers that carry an older
+    /// number are dropped.
+    id: u32 = 0,
+    /// The walk has to start over: the box, the folder or the tree changed.
+    stale: bool = false,
+    due_ns: u64 = 0,
+    /// Which tree and which folder the walk is over.
+    epoch: u32 = 0,
+    here: u32 = 0,
+    /// The walk started while folders were still being read, and so has
+    /// to be done again when they all are.
+    early: bool = false,
+    walk: blood_search.files.TextWalk = blood_search.files.TextWalk {},
+    /// An ask is with the reader.
+    out: bool = false,
+    rows: Vec<TextHit> = [],
+    /// How many files were opened.
+    read: u64 = 0,
+    /// Asks for the reader, which the main loop sends.
+    to_reader: Vec<blood_search.files.TextAsk> = [],
+}
+
+/// True when there is something to read for.
+pub fn Texts.wanted(texts: Texts) -> bool {
+    if !texts.asked { return false }
+    for word in texts.words { if word.len() >= TEXT_MIN_WORD { return true } }
+    false
+}
+
+/// True while files are still to be read.
+pub fn Texts.busy(texts: Texts) -> bool {
+    texts.wanted() && texts.rows.len() < TEXT_ROWS && (texts.stale || texts.out || !texts.walk.done())
+}
+
+fn Texts.start_over(mut texts: Texts, now_ns: u64) {
+    texts.id += 1
+    texts.stale = true
+    texts.out = false
+    texts.walk = blood_search.files.TextWalk {}
+    texts.rows.clear()
+    texts.read = 0
+    texts.due_ns = now_ns + TEXT_WAIT_NS
+}
+
+/// The box changed: this is what to read for from now on.
+pub fn Texts.ask(mut texts: Texts, asked: bool, move words: Vec<str>, since: u32, now_ns: u64) {
+    if !asked && !texts.asked { return }
+    texts.asked = asked
+    texts.words = words
+    texts.since = since
+    texts.start_over(now_ns)
+}
+
+/// One turn: starts the walk when it is time, and hands the reader the
+/// next few files when it has answered for the last ones. True when the
+/// rows were emptied.
+pub fn Texts.step(mut texts: Texts, files: Files, now_ns: u64) -> bool {
+    if !texts.wanted() { return false }
+    let emptied = false
+    let moved = texts.epoch != files.epoch || texts.here != files.lens.here
+    if !texts.stale && (moved || (texts.early && !files.busy())) {
+        emptied = !texts.rows.is_empty()
+        texts.start_over(now_ns)
+        // Nobody is typing: there is nothing to wait for.
+        texts.due_ns = now_ns
+    }
+    if texts.stale {
+        // The first read of the home folder fills the tree from nothing:
+        // a walk before it ends would find next to no files.
+        if now_ns < texts.due_ns || files.step is .Home { return emptied }
+        texts.stale = false
+        texts.epoch = files.epoch
+        texts.here = files.lens.here
+        texts.early = files.busy()
+        texts.walk = blood_search.files.TextWalk.under(files.tree, texts.here)
+    }
+    if texts.out || texts.walk.done() || texts.rows.len() >= TEXT_ROWS { return emptied }
+    let picked: Vec<u32> = []
+    files.tree.texts(mut texts.walk, TEXT_VISITS, TEXT_BATCH, texts.since, mut picked)
+    if picked.is_empty() { return emptied }
+    let asked = [blood_search.files.TextFile { entry, path: files.tree.path(entry) } for entry in picked]
+    texts.to_reader.push(blood_search.files.TextAsk { id: texts.id, words: texts.words.clone(), files: asked })
+    texts.out = true
+    emptied
+}
+
+/// Takes in one answer of the reader. True when there is something new to show.
+pub fn Texts.take(mut texts: Texts, move note: blood_search.files.TextNote) -> bool {
+    match move note {
+        .Line { id, entry, line } => {
+            if id != texts.id || texts.rows.len() >= TEXT_ROWS { return false }
+            texts.rows.push(TextHit { entry, line })
+            true
+        }
+        .Done { id, read } => {
+            if id != texts.id { return false }
+            texts.out = false
+            texts.read += read.to_u64()
+            true
+        }
+    }
+}
+
+/// "ideas.md:12" for a matching line.
+pub fn text_place(state: State, hit: TextHit) -> str {
+    "${state.files.tree.name(hit.entry)}:${hit.line.line_no}"
+}
+
+/// " +2 more lines" when more than one line of the file matches.
+pub fn more_lines(hit: TextHit) -> str {
+    if hit.line.lines < 2 { return "" }
+    let more = hit.line.lines - 1
+    "+$more more ${if more == 1 { "line" } else { "lines" }}"
+}
+
+/// What the footer says about the reading.
+pub fn texts_footer(texts: Texts) -> str {
+    if !texts.asked { return "" }
+    if !texts.wanted() { return " · inside files: type a word of $TEXT_MIN_WORD letters or more" }
+    let found = texts.rows.len()
+    let out = " · ${blood_search.files.count_text(found)} ${if found == 1 { "file" } else { "files" }} with it inside"
+    if found >= TEXT_ROWS {
+        out.push(", and the reading stopped there")
+    } else if texts.busy() {
+        out.push(" · reading… ${blood_search.files.count_text(texts.read)} read")
+    } else {
+        out.push(" of ${blood_search.files.count_text(texts.read)} read")
+    }
+    out
+}

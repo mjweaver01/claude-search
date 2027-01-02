@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The chart's numbers, and the chart under a made-up pointer. Every session
 // here is made up. `Fake` is the window without a window, from main_tests.

@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The window without a window: `ui.FakeShell` stands in for the GPU and
 // `ui.OutlineText` for fonts. Every session here is made up.
@@ -14,6 +14,7 @@ struct Fake { state: State, scene: ui.Scene<Msg>, shell: ui.FakeShell }
 
 fn Fake.open(sessions: [str]) -> Fake {
     let state = State.new("/made-up")
+    state.side = .Claude
     state.corpus = corpus_of(sessions)
     let fake = Fake { state, scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
     fake.frame()

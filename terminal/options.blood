@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // Turning command-line words into an `Options` value.
 
@@ -17,7 +17,7 @@ pub struct Options {
 pub struct BadUsage { why: str }
 
 pub const USAGE: str = """
-usage: claude-search WORDS... [--me | --claude] [--tools] [--subagents]
+usage: blood-search WORDS... [--me | --claude] [--tools] [--subagents]
                      [--repo NAME] [--since YYYY-MM-DD] [--limit N]
 
 Finds past Claude Code messages that contain every word, newest first.

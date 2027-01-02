@@ -1,0 +1,414 @@
+namespace blood_search.window
+
+// Drawing: turns a State into boxes and text. `draw` may run more than
+// once for one frame, so nothing here changes anything or reads a file.
+// The top line is shared; below it the Claude side is drawn here and the
+// Files side in files_draw.blood.
+
+pub fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
+    draw_window(state, mut v)
+}
+
+/// The whole window. `draw` may run more than once for one frame, so it only
+/// reads the state: no searching and no files here.
+pub fn draw_window(state: State, mut v: ui.View<Msg>) {
+    let theme = theme_of(state)
+    let pad = ui.Insets { left: 12.0, top: top_pad(state), right: 12.0, bottom: 12.0, specified: true }
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        // The switch and the box share the top line. There is one box and
+        // one text in it, whichever side is shown.
+        v.row("bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
+            draw_switch(state, theme, mut v)
+            v.field("q", box_hint(state.side), state.box, ui.FieldSpec {}) { move text => Msg.Typed { text } }
+            if !(state.side is .Claude) {
+                files_keys(state, mut v)
+            } else {
+                // `on_key` right after the field wins over the field's own
+                // keys, so Up and Down move the selection and the cursor
+                // stays in the box.
+                v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+                v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+                v.on_key(.PageUp, ui.Mods {}, Msg.Move { by: 0 - page_rows(state) })
+                v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page_rows(state) })
+                v.on_key(.Enter, ui.Mods {}, Msg.Copy)
+                v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+            }
+        }
+        if state.side is .Files {
+            draw_files(state, theme, mut v)
+        } else if state.side is .All {
+            draw_all(state, theme, mut v)
+        } else {
+            draw_filters(state, theme, mut v)
+            draw_chart(state, theme, mut v)
+            v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                draw_results(state, theme, mut v)
+                draw_preview(state, theme, mut v)
+            }
+            draw_footer(state, theme, mut v)
+        }
+    }
+    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.Side { side: .Files })
+    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.Side { side: .Claude })
+    v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, Msg.Side { side: .All })
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
+    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.FlipTheme)
+}
+
+/// What the empty box says, for each side.
+pub fn box_hint(side: Side) -> str {
+    match side {
+        .Files => "Search names, or a size: >1gb",
+        .Claude => "Search what you and Claude wrote",
+        .All => "Search files and Claude sessions together",
+    }
+}
+
+/// The switch between the sides: three words in one rounded box, the shown
+/// side's word lit.
+fn draw_switch(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { radius: 8.0, border: .Some(theme.border), border_w: 1.0, pad: ui.Insets.all(2.0) })
+    let base = ui.Style { radius: 6.0, font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
+    let off = v.style(base)
+    let lit = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), ..base })
+    v.row("side", ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: 30.0 }, gap: 2.0, style: frame }) { mut v =>
+        side(mut v, "Files", if state.side is .Files { lit } else { off }, .Files)
+        side(mut v, "Claude", if state.side is .Claude { lit } else { off }, .Claude)
+        side(mut v, "Both", if state.side is .All { lit } else { off }, .All)
+    }
+}
+
+fn side(mut v: ui.View<Msg>, label: str, style: ui.StyleId, side: Side) {
+    v.row(label, ui.Box { h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(Msg.Side { side })
+        v.text("label", label, style)
+    }
+}
+
+pub fn theme_of(state: State) -> ui.Theme {
+    if state.dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+/// The colour of a series of the chart in the current mode.
+pub fn ink_of(state: State, series: u64) -> ui.Color {
+    ui.Color.from_rgb(if state.dark { INK_DARK[series] } else { INK_LIGHT[series] }, 1.0)
+}
+
+/// The filter chips. A chip holds no state of its own: a click sends
+/// `Toggle`, `on` writes or removes a word such as `by:me` in the box, and
+/// the chip is lit when the filters read back out of the box say so.
+fn draw_filters(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let base = ui.Style { radius: 6.0, font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(theme.muted), border: .Some(theme.border), border_w: 1.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
+    let off = v.style(base)
+    let lit = v.style(ui.Style { color: .Some(theme.text), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), border: .Some(theme.muted), ..base })
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.row("filters", ui.Box { h: .Fixed { pt: FILTERS_H }, gap: 6.0, align: .Center, style: clipped }) { mut v =>
+        chip(mut v, "me", "Only me", if state.filter.who is .Some(.Me) { lit } else { off }, Msg.Toggle { prefix: "by:", value: "me" })
+        chip(mut v, "claude", "Only Claude", if state.filter.who is .Some(.Claude) { lit } else { off }, Msg.Toggle { prefix: "by:", value: "claude" })
+        // The date chips need today's date, which the main loop looks up.
+        if state.today > 0 {
+            for days in SINCE_CHIPS {
+                let from = state.today - days + 1
+                let style = if state.filter.since is .Some(day) && day == from { lit } else { off }
+                chip(mut v, "since $days", "Last $days days", style, Msg.Toggle { prefix: "since:", value: date_of(from) })
+            }
+        }
+        v.space()
+        if state.filter.any() || !state.problem.is_empty() { chip(mut v, "clear", "Clear filters", off, Msg.ClearFilters) }
+    }
+}
+
+/// The date chips: the last 7 days and the last 30, today included.
+const SINCE_CHIPS: [i64; 2] = [7, 30]
+
+/// One chip: a small rounded box with a word in it that sends `msg` when
+/// clicked. Blood has no stored closures, so a chip is a function that
+/// declares its nodes, and the click is a message value.
+fn chip(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: FILTERS_H }, pad: ui.Insets.xy(9.0, 0.0), align: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, style)
+    }
+}
+
+/// "2026-12-31" for a day counted from 1970.
+pub fn date_of(day: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
+/// The chart strip: who the colours are, the bars, and the dates under them.
+///
+/// Every bar is a column of plain boxes: an empty box that takes the room
+/// left over, then one box for each repo in the bar, then a thin mark that
+/// lights up under the bar holding the selected result. Layout does the
+/// arithmetic: the only number worked out here is each box's height.
+fn draw_chart(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let chart = state.chart
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let inks: Vec<ui.StyleId> = []
+    let tops: Vec<ui.StyleId> = []
+    for series in 0..SERIES {
+        let ink = ink_of(state, series)
+        inks.push(v.style(ui.Style { bg: .Some(ink), radius: 1.0 }))
+        tops.push(v.style(ui.Style { bg: .Some(ink), radii: .Some(ui.CornerRadii.new(3.0, 3.0, 1.0, 1.0)) }))
+    }
+    let clipped = v.style(ui.Style { clip_children: true })
+    let legend = v.style(ui.Style { radius: 4.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    let chosen = v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)) })
+    v.col("chart", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: CHART_HEAD_H }, gap: 4.0, align: .Center, style: clipped }) { mut v =>
+            for series in 0..SERIES {
+                if chart.bars == 0 || (series >= chart.names.len() && chart.totals[series] == 0) { continue }
+                let picked = series < chart.names.len() && !state.filter.repo.is_empty() && std.text.ascii_lower_str(chart.name(series)).contains(state.filter.repo)
+                v.row_ix(series, ui.Box { w: .Hug, gap: 5.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: if picked { chosen } else { legend } }) { mut v =>
+                    // A click on a repo's name filters to that repo.
+                    if series < chart.names.len() { v.on_click(Msg.Toggle { prefix: "repo:", value: repo_word(chart.name(series)) }) }
+                    v.rect("swatch", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: inks[series] })
+                    v.text("name", short(chart.name(series)), plain)
+                    v.text("count", "${chart.totals[series]}", muted)
+                }
+            }
+            v.space()
+            v.text("readout", chart_note(state), muted)
+        }
+        let quiet = v.style(ui.Style { radius: 3.0 })
+        let lit = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.08)) })
+        let mark_off = v.style(ui.Style {})
+        let mark_on = v.style(ui.Style { bg: .Some(theme.text), radius: 1.0 })
+        let here = selected_bar(state)
+        v.row("bars", ui.Box { h: .Fixed { pt: PLOT_H } }) { mut v =>
+            for bar in 0..chart.bars {
+                let style = if bar.to_i64() == state.hover { lit } else { quiet }
+                v.col_ix(bar, ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(1.0, 0.0), style }) { mut v =>
+                    v.spacer("room", .Fill, .Fill)
+                    // The last series is on top, the busiest repo at the bottom.
+                    let on_top = true
+                    for back in 0..SERIES {
+                        let series = SERIES - 1 - back
+                        let height = segment_h(chart, bar, series)
+                        if height == 0.0 { continue }
+                        let ink = if on_top { tops[series] } else { inks[series] }
+                        v.rect("series $series", ui.Box { h: .Fixed { pt: height }, style: ink })
+                        on_top = false
+                    }
+                    v.rect("mark", ui.Box { h: .Fixed { pt: 2.0 }, style: if here == bar.to_i64() { mark_on } else { mark_off } })
+                }
+                // One handler for the pointer on this column. The columns
+                // touch, so moving along the chart never falls between two.
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Down)) { move ev =>
+                    match ev.kind {
+                        .Move => .Send(Msg.Hover { bar: bar.to_i64() }),
+                        .Leave => .Send(Msg.Hover { bar: -1 }),
+                        .Down { .. } => .Send(Msg.Bar { bar }),
+                        _ => .Pass,
+                    }
+                }
+            }
+        }
+        v.rect("ground", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(theme.border) }) })
+        v.row("axis", ui.Box { h: .Fixed { pt: CHART_AXIS_H }, align: .Center, style: clipped }) { mut v =>
+            if chart.bars > 0 {
+                v.text("from", day_name(chart.first_day), muted)
+                v.space()
+                v.text("to", day_name(chart.first_day + chart.bars.to_i64() * chart.step_days - 1), muted)
+            }
+        }
+    }
+}
+
+/// How tall one repo's part of one bar is, in points. The tallest bar fills
+/// the plot. A part that has anything in it is at least 2 points, so one
+/// match among hundreds can still be seen.
+pub fn segment_h(chart: Chart, bar: u64, series: u64) -> f32 {
+    let count = chart.at(bar, series)
+    if count == 0 || chart.tallest == 0 { return 0.0 }
+    // 2 points for the mark under the bar, 1 for the gap above each part.
+    let room = PLOT_H - 2.0 - SERIES.to_f32()
+    std.num.max(room * count.to_f32() / chart.tallest.to_f32(), 2.0)
+}
+
+/// The right end of the legend line: the bar under the pointer, or what the
+/// chart counts and how tall its tallest bar is.
+pub fn chart_note(state: State) -> str {
+    let chart = state.chart
+    if chart.bars == 0 { return "" }
+    if state.hover >= 0 && state.hover < chart.bars.to_i64() { return chart.readout(state.hover.to_u64()) }
+    let what = if chart.everything { "messages" } else { "matches" }
+    "$what per ${chart.step_name()} · tallest bar ${chart.tallest}"
+}
+
+/// The bar that holds the selected result, or -1.
+pub fn selected_bar(state: State) -> i64 {
+    let .Some(hit) = state.chosen() else { return -1 }
+    if state.chart.bars == 0 { return -1 }
+    state.chart.bar_of(state.corpus.messages[hit.message.to_u64()].local_ms).to_i64()
+}
+
+/// A repo name short enough for the legend.
+fn short(move name: str) -> str {
+    if name.len() <= 22 { return name }
+    "${name[0..name.floor_char_boundary(21)]}…"
+}
+
+/// How many rows Page Up and Page Down move: one screen less one row.
+fn page_rows(state: State) -> i64 {
+    std.num.max((state.view_h / ROW_H).to_i64() - 1, 1)
+}
+
+/// The long list. `state.list.shown()` says which rows are on screen, and
+/// only those are declared, however many matches there are.
+fn draw_results(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let strong = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let row = ui.Style { clip_children: true, radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
+    let resting = v.style(row)
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
+    let dots: Vec<ui.StyleId> = [v.style(ui.Style { bg: .Some(ink_of(state, series)), radius: 3.5 }) for series in 0..SERIES]
+    let at = state.list.shown()
+    v.list("results", ui.Box { w: .Fixed { pt: RESULTS_W }, h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let cut = cut_of(state, i)
+            let style = if i == state.selected { chosen } else { resting }
+            v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0, pad: ui.Insets.xy(8.0, 5.0), style }) { mut v =>
+                v.on_click(Msg.Pick { row: i })
+                // The repo's colour from the chart, as a dot before the date.
+                v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("repo", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dots[series_of_row(state, i)] })
+                    v.text("meta", meta_of(state, i), muted)
+                }
+                // No rich text in `View`: three texts in a row, the middle
+                // one coloured. Text wraps when it runs out of room, so the
+                // line gets more room than any snippet needs and the row
+                // clips it at its edge.
+                v.row("line", ui.Box { w: .Fixed { pt: LINE_W } }) { mut v =>
+                    v.text("before", cut.before, plain)
+                    v.text("word", cut.word, strong)
+                    v.text("after", cut.after, plain)
+                }
+            }
+        }
+    }
+    // `v.list` does not scroll by itself: the wheel arrives as an input on
+    // the list, goes to `on` as a message, and `on` moves the list.
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// The right side: the whole message for the selected result. `v.scroll`
+/// handles the wheel itself. Its key holds the message's number, so picking
+/// another result starts a new pane at the top.
+fn draw_preview(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let pane = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.all(14.0) })
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let mono = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let .Some(hit) = state.chosen() else {
+        v.col("hint", ui.Box { h: .Fill, gap: 6.0, style: pane }) { mut v =>
+            v.text("what", hint(state), plain)
+            v.text("keys", "Up and Down choose a result · Return copies the command to resume it · by:me, repo:name and since:2026-12-01 filter · Cmd+D switches light and dark · Esc clears", muted)
+        }
+        return
+    }
+    let message = state.corpus.messages[hit.message.to_u64()]
+    v.scroll(pane_key(state, message), ui.Box { h: .Fill, gap: 10.0, style: pane }) { mut v =>
+        v.text("meta", meta_of(state, state.selected), muted)
+        v.text_box("resume", resume_of(state, hit), .Fill, .Hug, mono)
+        for k in 0..message.pieces.to_u64() {
+            v.text_box("piece $k", state.corpus.piece_text(message.first_piece.to_u64() + k), .Fill, .Hug, plain)
+        }
+    }
+}
+
+fn hint(state: State) -> str {
+    if !state.ready { return "Reading sessions…" }
+    if state.words.is_empty() && !state.filter.any() { "Type to search what you and Claude wrote." } else { "Nothing matches." }
+}
+
+/// A name for the preview pane that stays the same while the same message
+/// is shown, even when new sessions arrive and every message gets a new
+/// number. `ui` keeps a pane's scroll position by its key.
+pub fn pane_key(state: State, message: Message) -> str {
+    "message ${message.when_ms} ${message.pieces} ${state.corpus.sessions[message.session.to_u64()]}"
+}
+
+/// The command that gets back into the session of `hit`, or why there is none.
+pub fn resume_of(state: State, hit: Match) -> str {
+    blood_search.resume_line(state.corpus.hit(hit, 0))
+}
+
+fn draw_footer(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let loud = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    v.row("footer", ui.Box { h: .Fixed { pt: FOOTER_H }, align: .Center }) { mut v =>
+        v.text("numbers", footer(state), muted)
+        v.space()
+        v.text("notice", if state.problem.is_empty() { state.notice } else { state.problem }, loud)
+    }
+}
+
+/// One line of a row in three pieces, so the matching word can be coloured.
+pub struct Cut { before: str, word: str, after: str }
+
+/// The line of context for result `i`, cut around the first word.
+pub fn cut_of(state: State, i: u64) -> Cut {
+    let hit = state.hits[i]
+    let text = state.corpus.piece_text(hit.piece.to_u64())
+    // With filters and no words there is no match to colour: show the start.
+    if state.words.is_empty() { return Cut { before: blood_search.snippet(text, 0, 0), word: "", after: "" } }
+    let size = state.words[0].len()
+    let at = hit.at.to_u64()
+    let line = blood_search.snippet(text, at, size)
+    // `snippet` starts up to BEFORE bytes ahead of the word, on a character
+    // boundary, and puts "…" in front when it cut something off.
+    let from = text.floor_char_boundary(at - std.num.min(at, blood_search.BEFORE))
+    let word_at = at - from + if from > 0 { "…".len() } else { 0 }
+    Cut {
+        before: line[0..word_at].clone(),
+        word: line[word_at..word_at + size].clone(),
+        after: line[word_at + size..line.len()].clone(),
+    }
+}
+
+/// Which series of the chart result `i` belongs to.
+pub fn series_of_row(state: State, i: u64) -> u64 {
+    let place = state.corpus.messages[state.hits[i].message.to_u64()].place.to_u64()
+    if place < state.chart.series_of.len() { state.chart.series_of[place].to_u64() } else { REST }
+}
+
+/// "2026-12-30 14:05  demo  me" for result `i`.
+pub fn meta_of(state: State, i: u64) -> str {
+    let hit = state.hits[i]
+    let message = state.corpus.messages[hit.message.to_u64()]
+    let out = ""
+    std.time.push_civil(mut out, std.time.utc(std.time.Timestamp { ns: message.local_ms * 1000000 }), "%F %H:%M")
+    out.push("  ${blood_search.repo_name(state.corpus.places[message.place.to_u64()])}  ")
+    out.push(who_of(state.corpus.pieces[hit.piece.to_u64()].who, message.source))
+    out
+}
+
+fn who_of(who: blood_search.Who, source: blood_search.Source) -> str {
+    let name = if who is .Me { "me" } else { "claude" }
+    if source is .History { "$name (history)" } else { name }
+}
+
+pub fn footer(state: State) -> str {
+    if !state.ready { return "Reading sessions…" }
+    let searched = "${state.corpus.files} ${if state.corpus.files == 1 { "session" } else { "sessions" }} searched"
+    if state.words.is_empty() && !state.filter.any() { return "$searched · read in ${millis(state.load_ns)} ms · type to search" }
+    let matches = counted(state.hits.len(), state.words.is_empty())
+    "$matches · $searched · last search ${millis(state.search_ns)} ms"
+}
+
+/// Nanoseconds as milliseconds with two decimals: 1234567 is "1.23".
+pub fn millis(ns: u64) -> str {
+    let hundredths = ns / 10000
+    let cents = hundredths % 100
+    "${hundredths / 100}.${if cents < 10 { "0" } else { "" }}$cents"
+}

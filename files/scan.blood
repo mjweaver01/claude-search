@@ -1,0 +1,166 @@
+namespace blood_search.files
+
+// The scan: a queue of folders to read. Each step reads a batch of them on
+// every core at once and returns their listings in order. One thread (the
+// caller) then puts the listings in the tree.
+
+/// How many folders one step reads, and how many of those one worker takes
+/// at a time. A worker reuses one buffer for the folders it takes.
+const BATCH: u64 = 2048
+const TAKE: u64 = 16
+
+/// A folder waiting to be read.
+pub struct Job {
+    /// The scanner's number for this folder. Its listing carries it back.
+    ticket: u32,
+    path: str,
+}
+
+/// A run of jobs in the queue: the unit of parallel work.
+@derive(Copy)
+struct Run { from: u64, to: u64 }
+
+pub struct Scan {
+    /// The disk the scan started on. Folders on other disks are not read.
+    disk_id: u64,
+    /// Full paths of folders to leave unread for now (HELD).
+    hold: Vec<str> = [],
+    queue: Vec<Job> = [],
+    /// How many jobs at the front of `queue` are done.
+    done: u64 = 0,
+    /// Read one folder at a time and stop at the second long wait. A long
+    /// wait means macOS is asking for permission.
+    careful: bool = false,
+    waits: u64 = 0,
+}
+
+/// A wait this long for one folder is a person answering a question.
+const LONG_WAIT_NS: u64 = 1500000000
+
+/// A scan of the folder at `path`, which gets the number `ticket`.
+pub fn Scan.of(path: str, ticket: u32, move hold: Vec<str>) -> Scan needs { std.os.Libc } {
+    let scan = Scan { disk_id: disk_of(path), hold }
+    scan.queue.push(Job { ticket, path: path.clone() })
+    scan
+}
+
+pub fn Scan.is_done(scan: Scan) -> bool { scan.done >= scan.queue.len() }
+
+/// Reads the next batch of folders and adds their listings to `out`.
+/// Folders found inside them join the queue, each with a new number taken
+/// from `next_ticket`. False when there was nothing left to read.
+pub fn Scan.step(mut scan: Scan, mut next_ticket: u32, mut out: Vec<Listing>) -> bool
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks }
+{
+    if scan.is_done() { return false }
+    let from = scan.done
+    let to = std.num.min(scan.queue.len(), from + if scan.careful { 1 } else { BATCH })
+    let first = out.len()
+    if scan.careful && scan.waits >= 2 {
+        // The second question was one too many: leave the rest unread.
+        for i in from..scan.queue.len() { out.push(Listing.empty(scan.queue[i].ticket, .Held)) }
+        scan.done = scan.queue.len()
+        return true
+    }
+    if to - from <= TAKE {
+        list_run(scan.queue, Run { from, to }, scan.disk_id, mut out)
+    } else {
+        let runs: Vec<Run> = []
+        let at = from
+        while at < to {
+            runs.push(Run { from: at, to: std.num.min(to, at + TAKE) })
+            at += TAKE
+        }
+        let jobs = scan.queue
+        let disk_id = scan.disk_id
+        let parts = std.tasks.par_map_dynamic(runs, 1) { run =>
+            let part: Vec<Listing> = []
+            list_run(jobs, run, disk_id, mut part)
+            part
+        }
+        for part in move parts {
+            for listing in move part { out.push(listing) }
+        }
+    }
+    // One thread hands out the numbers, so they follow the queue's order.
+    for i in 0..to - from {
+        if out[first + i].took_ns >= LONG_WAIT_NS { scan.waits += 1 }
+        let folder = scan.queue[from + i].path.clone()
+        scan.plan(folder, mut out[first + i], mut next_ticket)
+    }
+    scan.done = to
+    // Drop the paths of folders that are done once they are most of the queue.
+    if scan.done >= 4096 && scan.done * 2 >= scan.queue.len() {
+        let rest: Vec<Job> = []
+        for i in scan.done..scan.queue.len() { rest.push(Job { ticket: scan.queue[i].ticket, path: scan.queue[i].path.clone() }) }
+        scan.queue = rest
+        scan.done = 0
+    }
+    true
+}
+
+/// Decides which of the folders in `listing` (the listing of `folder`) are
+/// read next, and queues them. A folder kept in iCloud, on another disk or
+/// already refused is never queued, so it is never opened. A folder on the
+/// hold list is marked HELD and waits for the window to ask.
+pub fn Scan.plan(mut scan: Scan, folder: str, mut listing: Listing, mut next_ticket: u32) {
+    for j in 0..listing.found.len() {
+        let flags = listing.found[j].flags
+        if (flags & DIR) == 0 || (flags & (CLOUD | AWAY | UNREAD)) != 0 { continue }
+        let path = child_path(folder, listing.name(j))
+        if scan.hold.contains(path) {
+            listing.found[j].flags = flags | HELD
+            continue
+        }
+        next_ticket += 1
+        listing.found[j].ticket = next_ticket
+        scan.queue.push(Job { ticket: next_ticket, path })
+    }
+}
+
+/// Lists the folders of one run, one after another, with one buffer.
+fn list_run(jobs: [Job], run: Run, disk_id: u64, mut out: Vec<Listing>) needs { std.os.Libc, walk.DarwinBulkSys } {
+    let buf = std.bytes.Bytes.new()
+    for i in run.from..run.to {
+        out.push(list_folder(jobs[i].path, jobs[i].ticket, disk_id, mut buf))
+    }
+}
+
+/// `folder` + "/" + `name`. A name that is not UTF-8 gets "?" marks: such
+/// a folder then fails to open and shows as not read.
+pub fn child_path(folder: str, name: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(folder.len() + 1 + name.len)
+    out.push_str(folder)
+    if !folder.ends_with("/") { out.push_byte('/') }
+    out.push_bytes(name)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Reads everything under `path` into a new tree, on this thread: the
+/// whole scan in one call, for `main` and for tests.
+pub fn scan_all(path: str, move hold: Vec<str>) -> Tree needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let tree = Tree.new(path.clone())
+    let ticket: u32 = 0
+    read_under(mut tree, 0, move hold, mut ticket)
+    tree
+}
+
+/// Reads the folder `e` of the tree and everything under it, on this
+/// thread. The first time, that fills it. After that, its own listing is
+/// compared with what the tree holds, and only folders that are new get
+/// read further down.
+pub fn read_under(mut tree: Tree, e: u32, move hold: Vec<str>, mut ticket: u32) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let todo: Vec<u32> = [e]
+    let listings: Vec<Listing> = []
+    while !todo.is_empty() {
+        let next = todo.pop() ?? NONE
+        if next == NONE || tree.has(next, DEAD) { continue }
+        ticket += 1
+        tree.expect(ticket, next)
+        let scan = Scan.of(tree.path(next), ticket, hold.clone())
+        while scan.step(mut ticket, mut listings) {
+            for listing in listings { tree.merge(listing, mut todo) }
+            listings.clear()
+        }
+    }
+}

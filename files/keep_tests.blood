@@ -1,0 +1,137 @@
+namespace blood_search.files
+
+// The keeper on a made-up tree in a temporary folder: a real watcher and a
+// real channel, and no window.
+
+/// Takes notes from the keeper into the tree until `until` says stop or
+/// `wait_ms` pass. New folders are asked for, as the window does.
+fn follow(mut tree: Tree, asks: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, wait_ms: u64, until: |Tree, Took| -> bool) -> bool {
+    let deadline = std.perf.now_ns() + wait_ms * 1000000
+    let wanted: Vec<u32> = []
+    let id: u32 = 100
+    while std.perf.now_ns() < deadline {
+        let note = match notes.recv_timeout(50000000) {
+            .Ok(note) => note,
+            .Err(_) => continue,
+        }
+        let took = tree.take(move note, 1, mut wanted)
+        for folder in wanted {
+            id += 1
+            let _ = asks.send(Ask.Read { epoch: 1, id, path: tree.path(folder), anchor: folder, hold: [], careful: false })
+        }
+        wanted.clear()
+        if until(tree, took) { return true }
+    }
+    false
+}
+
+fn write(path: str, size: u64) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, Vec.filled<u8>(size, 'x'))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs the keeper on `root` beside `drive`, and returns what `drive` found
+/// wrong, or "". Channels and tasks are linear: they are closed here, on
+/// the one way out.
+fn with_keeper(root: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks }
+{
+    let asks = std.sync.Channel.new<Ask>(0)
+    let notes = std.sync.Channel.new<Note>(0)
+    let problem = ""
+    scope {
+        let task = fork { keep(root, 100, asks, notes) }
+        problem = drive(root, asks, notes)
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move notes)
+    problem
+}
+
+/// Changes the folder step by step and waits for the tree to follow.
+fn drive(root: str, asks: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>) -> str needs { std.sys.Fs } {
+    let tree = Tree.new(root.clone())
+    let _ = asks.send(Ask.Read { epoch: 1, id: 1, path: root.clone(), anchor: 0, hold: [], careful: false })
+    let ok = follow(mut tree, asks, notes, 20000) { (_t: Tree, took: Took) -> bool => took == Took.Done { id: 1 } }
+    if !ok { return "the first read did not finish" }
+    if tree.entries[0].len != 1050 || tree.entries[0].items != 4 || tree.at_least(0) { return "the first read is wrong: ${tree.entries[0].len} bytes, ${tree.entries[0].items} items" }
+
+    // A new file, deep down.
+    if !write("$root/a/b/two", 300) { return "could not write" }
+    ok = follow(mut tree, asks, notes, 20000) { (t: Tree, _took: Took) -> bool => t.entries[0].len == 1350 }
+    if !ok { return "a new file was not seen: ${tree.entries[0].len}" }
+    if tree.entries[0].items != 5 { return "a new file was not counted" }
+
+    // A file grows.
+    if !write("$root/top", 5000) { return "could not write" }
+    ok = follow(mut tree, asks, notes, 20000) { (t: Tree, _took: Took) -> bool => t.entries[0].len == 6300 }
+    if !ok { return "a grown file was not seen: ${tree.entries[0].len}" }
+
+    // A new folder with things in it: the window asks for a read.
+    let made = try {
+        std.sys.Fs.make_dir_all("$root/new/inner")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made || !write("$root/new/inner/deep", 70) { return "could not write" }
+    ok = follow(mut tree, asks, notes, 20000) { (t: Tree, _took: Took) -> bool => t.entries[0].len == 6370 && !t.at_least(0) }
+    if !ok { return "a new folder was not read: ${tree.entries[0].len}" }
+    if tree.entries[0].items != 8 { return "a new folder was not counted: ${tree.entries[0].items}" }
+
+    // A folder goes away with everything in it.
+    let removed = try {
+        std.sys.Fs.remove_tree("$root/a")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !removed { return "could not remove" }
+    ok = follow(mut tree, asks, notes, 20000) { (t: Tree, _took: Took) -> bool => t.entries[0].len == 5070 }
+    if !ok { return "a removed folder was not seen: ${tree.entries[0].len}" }
+    if tree.entries[0].items != 4 || tree.find("$root/a/b/one") is .Some(_) { return "a removed folder left things behind" }
+    ""
+}
+
+@timeout(ms: 120000)
+test "the keeper reads a folder, then follows what changes in it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, Kernel, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("files-keep")?
+        let made = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // The watcher reports real paths: /private/var, not /var.
+        let root = std.sys.Fs.resolve(made)?
+        std.sys.Fs.make_dir_all("$root/a/b")?
+        assert write("$root/a/b/one", 1000)
+        assert write("$root/top", 50)
+        assert with_keeper(root) == ""
+    }
+}
+
+test "a note for an older tree, or for a folder not read yet, changes nothing" {
+    let tree = Tree.new("/home")
+    let wanted: Vec<u32> = []
+    let first = Listing.empty(7, .Read)
+    first.names.push_str("docs")
+    first.found.push(Found { name_at: 0, name_len: 4, flags: DIR, disk: 0, len: 0, mtime: 0, ino: 1, ticket: 8 })
+    assert tree.take(Note.Found { epoch: 1, anchor: 0, listing: Listing.empty(7, .Read) }, 2, mut wanted) == Took.Nothing
+    assert tree.take(Note.Found { epoch: 2, anchor: 0, listing: first }, 2, mut wanted) == Took.Changed
+    assert tree.has(tree.find("/home/docs") ?? NONE, PENDING)
+    // A change in /home/docs before its first listing arrived.
+    let early = Listing.empty(0, .Read)
+    early.names.push_str("x")
+    early.found.push(Found { name_at: 0, name_len: 1, flags: 0, disk: 10, len: 10, mtime: 0, ino: 2 })
+    assert tree.take(Note.Changed { epoch: 2, path: "/home/docs", listing: early }, 2, mut wanted) == Took.Nothing
+    assert tree.entries[0].len == 0
+    assert tree.take(Note.Changed { epoch: 2, path: "/home/nowhere", listing: Listing.empty(0, .Read) }, 2, mut wanted) == Took.Nothing
+    assert tree.take(Note.Done { epoch: 2, id: 5 }, 2, mut wanted) == Took.Done { id: 5 }
+    assert tree.take(Note.Done { epoch: 1, id: 5 }, 2, mut wanted) == Took.Nothing
+}
+
+test "paths inside a folder" {
+    assert is_under("/a/b", "/a")
+    assert is_under("/a", "/a")
+    assert !is_under("/ab", "/a")
+    assert !is_under("/", "/a")
+    assert is_under("/a", "/")
+}

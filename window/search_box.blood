@@ -1,0 +1,174 @@
+namespace blood_search.window
+
+// The search box. There is one, whichever side is shown. `split_box` cuts
+// its text into the part the Claude search reads and the part the files
+// search reads; `read_query` then reads the Claude part into words and
+// filters. The chips write filter words into the same text.
+
+/// What the box asks for: the words to find, the filters, and what was
+/// wrong with a filter, if anything.
+pub struct Asked { words: Vec<str> = [], filter: Filter = Filter {}, problem: str = "" }
+
+/// The filter words. Each is the Terminal tool's switch of the same name.
+const FILTER_WORDS: [str; 6] = ["by:", "repo:", "since:", "in:", "type:", "text:"]
+
+/// Splits the box into words and filters. `by:me`, `by:claude`,
+/// `repo:NAME` and `since:2026-12-31` are filters; every other word must be
+/// found in the text.
+pub fn read_query(query: str) -> Asked {
+    let asked = Asked {}
+    for word in blood_search.lower_words([query.clone()]) {
+        if word.starts_with("by:") {
+            match word["by:".len()..word.len()] {
+                "me" => asked.filter.who = .Some(.Me),
+                "claude" => asked.filter.who = .Some(.Claude),
+                _ => asked.problem = "by: wants me or claude",
+            }
+        } else if word.starts_with("repo:") {
+            asked.filter.repo = word["repo:".len()..word.len()].clone()
+        } else if word.starts_with("since:") {
+            let date = try std.time.parse_date(word["since:".len()..word.len()])
+            match date {
+                .Ok(day) => asked.filter.since = .Some(std.time.days_from_civil(day)),
+                .Err(_) => asked.problem = "since: wants a date like 2026-12-31",
+            }
+        } else {
+            asked.words.push(word.clone())
+        }
+    }
+    asked
+}
+
+fn is_filter(word: str, prefix: str) -> bool {
+    std.text.ascii_lower_str(word).starts_with(prefix)
+}
+
+/// The box's text with the filter `prefix` + `value` switched: taken out
+/// when it was there, else put in, in place of any other filter of that
+/// kind. Filters go in front and the words keep their order, so the cursor,
+/// which the field leaves at the end, is where typing goes on.
+pub fn toggled(query: str, prefix: str, value: str) -> str {
+    let token = "$prefix$value"
+    let had = false
+    let out = ""
+    for word in query.split(" ") {
+        if word.is_empty() { continue }
+        if is_filter(word, prefix) {
+            if std.text.ascii_lower_str(word) == token { had = true }
+            continue
+        }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if had { return out }
+    "$token $out"
+}
+
+fn is_any_filter(word: str) -> bool {
+    for prefix in FILTER_WORDS {
+        if is_filter(word, prefix) { return true }
+    }
+    false
+}
+
+/// The box's text with every filter taken out.
+pub fn without_filters(query: str) -> str {
+    let out = ""
+    for word in query.split(" ") {
+        if word.is_empty() || is_any_filter(word) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// The word a click on a repo in the legend puts after `repo:`. A filter
+/// is one word, so a name with a space in it is cut at the space: `repo:`
+/// matches part of a name, and that part still finds it.
+pub fn repo_word(move name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    lower[0..(lower.find(" ") ?? lower.len())].clone()
+}
+
+/// The box's text, split for the two searches.
+///
+/// | in the box            | files search        | Claude search       |
+/// |-----------------------|---------------------|---------------------|
+/// | a word                | in the name         | in the message      |
+/// | `>1gb`, `<10mb`       | size on disk        | leaves sessions out |
+/// | `since:2026-12-01`    | changed on or after | written on or after |
+/// | `in:NAME`             | inside that folder  | in that repo        |
+/// | `type:files|folders`  | that kind           | leaves sessions out |
+/// | `type:claude`         | leaves files out    | everything          |
+/// | `by:me`, `repo:NAME`  | leaves files out    | who spoke, which repo |
+/// | `text:on`             | also reads inside   | nothing             |
+///
+/// "Leaves out" only counts where both are shown together. On the Files
+/// side a `by:me` in the box is simply not a files filter.
+@derive(Eq, Show)
+pub struct Parts {
+    claude: str = "",
+    files: str = "",
+    /// A filter in the box is one that no file can pass, or no session.
+    no_files: bool = false,
+    no_claude: bool = false,
+    /// `text:on` is in the box: files are read for the words as well.
+    text: bool = false,
+}
+
+pub fn split_box(text: str) -> Parts {
+    let parts = Parts {}
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        let lower = std.text.ascii_lower_str(word)
+        if lower.starts_with("text:") {
+            parts.text = lower == "text:on"
+        } else if lower.starts_with("by:") || lower.starts_with("repo:") {
+            add_word(mut parts.claude, word)
+            parts.no_files = true
+        } else if blood_search.files.is_size_word(lower) {
+            add_word(mut parts.files, word)
+            parts.no_claude = true
+        } else if lower.starts_with("type:") {
+            add_word(mut parts.files, word)
+            let kind = lower["type:".len()..lower.len()]
+            if kind == "claude" || kind == "session" || kind == "sessions" { parts.no_files = true } else { parts.no_claude = true }
+        } else if lower.starts_with("in:") {
+            add_word(mut parts.files, word)
+            add_word(mut parts.claude, "repo:${word["in:".len()..word.len()]}")
+        } else {
+            add_word(mut parts.files, word)
+            add_word(mut parts.claude, word)
+        }
+    }
+    parts
+}
+
+fn add_word(mut text: str, word: str) {
+    if !text.is_empty() { text.push(" ") }
+    text.push(word)
+}
+
+/// The box's text with every word that starts with `prefix` taken out and
+/// `token` put in front. An empty `token` only takes them out.
+pub fn with_word(query: str, prefix: str, token: str) -> str {
+    let out = token.clone()
+    for word in query.split(" ") {
+        if word.is_empty() || is_filter(word, prefix) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if !token.is_empty() && out.len() == token.len() { out.push(" ") }
+    out
+}
+
+/// The day a `since:` in the box names, counted from 1970, when it has one
+/// that reads as a date.
+pub fn since_day(query: str) -> Option<i64> {
+    for word in query.split(" ") {
+        if !is_filter(word, "since:") { continue }
+        let date = try std.time.parse_date(word["since:".len()..word.len()])
+        if date is .Ok(day) { return .Some(std.time.days_from_civil(day)) }
+    }
+    .None
+}

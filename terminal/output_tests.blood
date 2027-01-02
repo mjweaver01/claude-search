@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 fn hit_at(when_ms: i64, uuid: str, session: str, modified_ns: i64) -> Hit {
     Hit { when_ms, cwd: "/tmp/Demo", who: .Me, source: .Session, line: "x", session: session.clone(), uuid: uuid.clone(), modified_ns }

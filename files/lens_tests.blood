@@ -1,0 +1,285 @@
+namespace blood_search.files
+
+// The rows of the Files view, on a tree made up in memory.
+
+/// Adds a made-up listing of `folder` to the tree. Each thing is a name
+/// and a size on disk; a name that ends in "/" is a folder.
+fn fill(mut tree: Tree, mut ticket: u32, folder: str, things: [(str, u64)]) {
+    let e = tree.find(folder) ?? NONE
+    ticket += 1
+    tree.expect(ticket, e)
+    let listing = Listing.empty(ticket, .Read)
+    for thing in things {
+        let is_dir = thing.0.ends_with("/")
+        let name = if is_dir { thing.0[0..thing.0.len() - 1].clone() } else { thing.0.clone() }
+        listing.found.push(Found {
+            name_at: listing.names.len().to_u32(),
+            name_len: name.len().to_u16(),
+            flags: if is_dir { DIR } else { 0 },
+            disk: if is_dir { 0 } else { thing.1 },
+            len: if is_dir { 0 } else { thing.1 },
+            mtime: thing.1.to_u32(),
+            ino: 0,
+        })
+        listing.names.push_str(name)
+    }
+    let wanted: Vec<u32> = []
+    tree.merge(listing, mut wanted)
+    // Nobody reads the made-up folders: mark them read and empty.
+    let none: Vec<u32> = []
+    for inner in wanted {
+        ticket += 1
+        tree.expect(ticket, inner)
+        tree.merge(Listing.empty(ticket, .Read), mut none)
+    }
+}
+
+/// /home with photos/ (two big files, and a folder inside), code/ and
+/// three files of its own.
+fn made() -> Tree {
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    fill(mut tree, mut ticket, "/home", [("photos/", 0), ("code/", 0), ("notes.txt", 4000), ("Movie.mov", 2500000000), ("archive.zip", 150000000)])
+    fill(mut tree, mut ticket, "/home/photos", [("beach.jpg", 6000000), ("Beach Party.mov", 1200000000), ("old/", 0)])
+    fill(mut tree, mut ticket, "/home/photos/old", [("beach 1999.jpg", 900000)])
+    fill(mut tree, mut ticket, "/home/code", [("main.blood", 12000), ("beach.md", 300)])
+    tree
+}
+
+fn names(lens: Lens, tree: Tree) -> str {
+    let out = ""
+    for e in lens.rows {
+        if !out.is_empty() { out.push(" | ") }
+        out.push(tree.name(e))
+    }
+    out
+}
+
+fn typed(mut lens: Lens, tree: Tree, text: str) {
+    lens.query = text.clone()
+    lens.refresh(tree)
+}
+
+test "an empty box lists the current folder, biggest first, files and folders mixed" {
+    let tree = made()
+    let lens = Lens {}
+    lens.refresh(tree)
+    assert names(lens, tree) == "Movie.mov | photos | archive.zip | code | notes.txt"
+    assert lens.found == 5
+    assert tree.entries[0].disk == 3856916300
+}
+
+test "entering a folder and going up" {
+    let tree = made()
+    let lens = Lens {}
+    lens.enter(tree, tree.find("/home/photos") ?? NONE)
+    assert names(lens, tree) == "Beach Party.mov | beach.jpg | old"
+    lens.enter(tree, tree.find("/home/photos/old") ?? NONE)
+    assert names(lens, tree) == "beach 1999.jpg"
+    assert lens.trail(tree).len() == 3
+    assert lens.up(tree)
+    assert lens.up(tree)
+    assert !lens.up(tree)
+    assert lens.here == 0
+    // A file is not a folder: nothing happens.
+    lens.enter(tree, tree.find("/home/notes.txt") ?? NONE)
+    assert lens.here == 0
+}
+
+test "words find names at every depth below the current folder, with where they are" {
+    let tree = made()
+    let lens = Lens {}
+    typed(mut lens, tree, "beach")
+    assert names(lens, tree) == "Beach Party.mov | beach.jpg | beach 1999.jpg | beach.md"
+    assert lens.where_is(tree, lens.rows[2]) == "photos/old"
+    assert lens.where_is(tree, lens.rows[3]) == "code"
+    // Every word must be there, in any order and any case.
+    typed(mut lens, tree, "JPG beach")
+    assert names(lens, tree) == "beach.jpg | beach 1999.jpg"
+    typed(mut lens, tree, "beach nothing")
+    assert lens.rows.is_empty() && lens.found == 0
+    // Below the current folder only.
+    lens.enter(tree, tree.find("/home/photos") ?? NONE)
+    typed(mut lens, tree, "beach")
+    assert names(lens, tree) == "Beach Party.mov | beach.jpg | beach 1999.jpg"
+    assert lens.where_is(tree, lens.rows[0]) == ""
+    assert lens.where_is(tree, lens.rows[2]) == "old"
+    // A folder's own name matches too.
+    lens.enter(tree, 0)
+    typed(mut lens, tree, "old")
+    assert names(lens, tree) == "old"
+}
+
+test "a word never matches across the end of one name into the next" {
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    fill(mut tree, mut ticket, "/home", [("ab", 1), ("cd", 2), ("bc", 3)])
+    let lens = Lens {}
+    typed(mut lens, tree, "bc")
+    assert names(lens, tree) == "bc"
+    typed(mut lens, tree, "abcd")
+    assert lens.found == 0
+}
+
+test "sizes in the box filter, alone or with words" {
+    let tree = made()
+    let lens = Lens {}
+    typed(mut lens, tree, ">1gb")
+    assert names(lens, tree) == "Movie.mov | photos | Beach Party.mov"
+    typed(mut lens, tree, ">100mb <2gb")
+    assert names(lens, tree) == "photos | Beach Party.mov | archive.zip"
+    typed(mut lens, tree, "<10mb beach")
+    assert names(lens, tree) == "beach.jpg | beach 1999.jpg | beach.md"
+    typed(mut lens, tree, ">1.5gb")
+    assert names(lens, tree) == "Movie.mov"
+    typed(mut lens, tree, ">big")
+    assert lens.asked.problem == "a size looks like >1gb or <10mb"
+    assert read_box(">=1kb", 0).over == 1000
+    assert read_box("<2k", 0).under == 2000
+    assert size_of("1.5gb") == .Some(1500000000)
+    assert size_of("10") == .Some(10)
+    assert size_of("10xb") is .None
+    assert size_of("gb") is .None
+}
+
+test "files only, folders only" {
+    let tree = made()
+    let lens = Lens {}
+    lens.kind = .Folders
+    lens.refresh(tree)
+    assert names(lens, tree) == "photos | code"
+    lens.kind = .Files
+    lens.refresh(tree)
+    assert names(lens, tree) == "Movie.mov | archive.zip | notes.txt"
+    typed(mut lens, tree, ">1gb")
+    assert names(lens, tree) == "Movie.mov | Beach Party.mov"
+    lens.kind = .Folders
+    typed(mut lens, tree, ">1gb")
+    assert names(lens, tree) == "photos"
+}
+
+test "a click on a heading sorts, and a second click turns the order round" {
+    let tree = made()
+    let lens = Lens {}
+    lens.sort_by(tree, .Name)
+    assert names(lens, tree) == "archive.zip | code | Movie.mov | notes.txt | photos"
+    lens.sort_by(tree, .Name)
+    assert names(lens, tree) == "photos | notes.txt | Movie.mov | code | archive.zip"
+    lens.sort_by(tree, .Items)
+    assert names(lens, tree) == "photos | code | archive.zip | Movie.mov | notes.txt"
+    lens.sort_by(tree, .Size)
+    lens.sort_by(tree, .Size)
+    assert names(lens, tree) == "notes.txt | code | archive.zip | photos | Movie.mov"
+    lens.sort_by(tree, .Changed)
+    assert tree.name(lens.rows[0]) == "Movie.mov"
+}
+
+test "the size buttons write into the box" {
+    assert with_size("", ">1gb") == ">1gb "
+    assert with_size("beach", ">1gb") == ">1gb beach"
+    assert with_size(">100mb beach <5gb", ">1gb") == ">1gb beach"
+    assert with_size(">1gb beach", "") == "beach"
+    assert with_size(">1gb ", "") == ""
+}
+
+test "many matches come out in the same order as few" {
+    // Enough matches to take the path that walks one order of everything,
+    // checked against sorting the matches themselves.
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    let things: Vec<(str, u64)> = []
+    for i in 0..30000 { things.push(("file $i.dat", (i * 7919) % 100003)) }
+    fill(mut tree, mut ticket, "/home", things)
+    let lens = Lens {}
+    typed(mut lens, tree, "file")
+    assert lens.found == 30000
+    assert lens.rows.len() == ROW_LIMIT
+    let expected: Vec<u32> = []
+    for e in 1..tree.len() { expected.push(e.to_u32()) }
+    sort_entries(tree, mut expected, .Size, false)
+    for i in 0..ROW_LIMIT { assert lens.rows[i] == expected[i] }
+    // And turned round.
+    lens.sort_by(tree, .Size)
+    for i in 0..ROW_LIMIT { assert lens.rows[i] == expected[29999 - i] }
+}
+
+test "a change right after a big search shows in its place without sorting everything again" {
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    let things: Vec<(str, u64)> = [("later/", 0)]
+    for i in 0..30000 { things.push(("file $i.dat", 1000 + i)) }
+    fill(mut tree, mut ticket, "/home", things)
+    let lens = Lens {}
+    typed(mut lens, tree, "FILE")
+    assert lens.found == 30000
+    let made_at = lens.order_ns
+    // A new match arrives, bigger than all, and one smaller than all.
+    fill(mut tree, mut ticket, "/home/later", [("File huge.dat", 999999), ("file tiny.dat", 1)])
+    lens.refresh(tree)
+    assert lens.found == 30002
+    // The order of everything was not made again for it.
+    assert lens.order_ns == made_at
+    assert tree.name(lens.rows[0]) == "File huge.dat"
+    assert tree.name(lens.rows[1]) == "file 29999.dat"
+    assert lens.rows.len() == ROW_LIMIT
+    // Turned round, the smallest is first.
+    lens.sort_by(tree, .Size)
+    assert tree.name(lens.rows[0]) == "file tiny.dat"
+    assert tree.name(lens.rows[1]) == "file 0.dat"
+}
+
+test "since: keeps what changed on or after a day, by my clock" {
+    // `fill` gives each made-up file its size as its date, in seconds.
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    // 86400 * 20000 is 2024-10-04 00:00 UTC.
+    fill(mut tree, mut ticket, "/home", [("before.txt", 1727999999), ("after.txt", 1728000000), ("later.txt", 1728090000)])
+    let lens = Lens {}
+    typed(mut lens, tree, "since:2024-10-04")
+    assert lens.found == 2
+    // Two hours east of UTC the day starts two hours sooner.
+    lens.zone_s = 7200
+    typed(mut lens, tree, "since:2024-10-04 txt")
+    assert lens.found == 3
+    typed(mut lens, tree, "since:2024-10-05")
+    assert lens.found == 1
+    typed(mut lens, tree, "since:soon")
+    assert lens.asked.problem == "since: wants a date like 2026-12-31"
+}
+
+test "in: keeps what is inside a folder with that name, at any depth" {
+    let tree = made()
+    let lens = Lens {}
+    typed(mut lens, tree, "in:PHOTO")
+    let inside = lens.found
+    assert inside > 0
+    for e in lens.rows { assert tree.is_within(e, tree.find("/home/photos") ?? NONE) }
+    // The folder itself is not inside itself.
+    assert !lens.rows.contains(tree.find("/home/photos") ?? NONE)
+    typed(mut lens, tree, "in:photo in:nowhere")
+    assert lens.found == 0
+    typed(mut lens, tree, "in:code blood")
+    assert lens.found == 1
+    assert tree.name(lens.rows[0]) == "main.blood"
+}
+
+test "type: in the box keeps files or folders, or nothing for claude" {
+    let tree = made()
+    let lens = Lens {}
+    typed(mut lens, tree, "type:folders")
+    assert lens.found > 0
+    for e in lens.rows { assert tree.is_dir(e) }
+    typed(mut lens, tree, "type:files")
+    for e in lens.rows { assert !tree.is_dir(e) }
+    typed(mut lens, tree, "type:claude")
+    assert lens.rows.is_empty()
+    typed(mut lens, tree, "type:socks")
+    assert lens.asked.problem == "type: wants files, folders or claude"
+}
+
+test "a length is shown beside the space on disk only when it says something" {
+    assert !differs(8192, 5000, 1)
+    assert differs(28672, 50000000, 1)
+    assert differs(40000000, 1000, 1)
+    assert !differs(100000000, 60000000, 20000)
+}

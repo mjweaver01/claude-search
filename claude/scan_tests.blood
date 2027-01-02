@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // Made-up session files, written to a temporary folder or kept in memory.
 
@@ -90,7 +90,7 @@ test "session ids come from file names" {
 
 test "files are found, sliced and searched on disk" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
-        std.r#test.with_temp_dir("claude-search-test") { dir => check_files_on_disk(dir)? }?
+        std.r#test.with_temp_dir("blood-search-test") { dir => check_files_on_disk(dir)? }?
     }
 }
 
@@ -117,7 +117,7 @@ fn check_files_on_disk(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.s
 
 test "history gives only prompts whose session is gone" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
-        std.r#test.with_temp_dir("claude-search-test") { dir => check_history(dir)? }?
+        std.r#test.with_temp_dir("blood-search-test") { dir => check_history(dir)? }?
     }
 }
 

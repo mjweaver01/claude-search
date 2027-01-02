@@ -1,0 +1,302 @@
+namespace blood_search.window
+
+// The list of both: the made-up home folder of `Fake.files` and made-up
+// sessions, searched from one box.
+
+/// The Files window of `Fake.files_read`, with three made-up sessions read
+/// as well, switched to the list of both.
+fn Fake.both() -> Fake {
+    let fake = Fake.files_read()
+    fake.state.corpus = corpus_of([
+        said("d1", "2026-12-29", "demo", "run the demo again"),
+        said("d2", "2026-12-30", "demo", "the log is too long"),
+        said("e1", "2026-12-30", "elsewhere", "a demo of the parser"),
+    ])
+    fake.send(.Loaded { took_ns: 1500000 })
+    fake.send(.Side { side: .All })
+    fake.frame()
+    fake
+}
+
+/// What each row is and says: "file big.mov", "claude run the demo again".
+fn Fake.mixed(fake: Fake) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in fake.state.all.rows {
+        if row.session {
+            let cut = cut_of(fake.state, row.at.to_u64())
+            out.push("claude ${cut.before}${cut.word}${cut.after}")
+        } else {
+            out.push("${kind_word(fake.state, row)} ${shown_name(fake.state.files.tree, mixed_entry(fake.state, row))}")
+        }
+    }
+    out
+}
+
+test "the box is split between the two searches" {
+    let parts = split_box("demo parser")
+    assert parts.files == "demo parser" && parts.claude == "demo parser"
+    assert !parts.no_files && !parts.no_claude
+    // A size is for files alone, and so only files can pass it.
+    parts = split_box("demo >1gb")
+    assert parts.files == "demo >1gb" && parts.claude == "demo" && parts.no_claude && !parts.no_files
+    // Who wrote a message is for sessions alone.
+    parts = split_box("by:me demo")
+    assert parts.files == "demo" && parts.claude == "by:me demo" && parts.no_files && !parts.no_claude
+    // A place is a folder for files and a repo for sessions.
+    parts = split_box("in:demo log")
+    assert parts.files == "in:demo log" && parts.claude == "repo:demo log"
+    // A date is the same word for both.
+    parts = split_box("since:2026-12-30")
+    assert parts.files == "since:2026-12-30" && parts.claude == "since:2026-12-30"
+    parts = split_box("type:claude demo")
+    assert parts.no_files && !parts.no_claude
+    parts = split_box("type:folders demo")
+    assert parts.no_claude && !parts.no_files
+}
+
+test "one box finds files, folders and sessions, newest first" {
+    let fake = Fake.both()
+    // Nothing is listed until something is asked for.
+    assert fake.state.all.rows.is_empty()
+    assert all_empty_text(fake.state).starts_with("Type to find files")
+    fake.send(.Typed { text: "demo" })
+    // The sessions are from December 2026; the made-up files have no date.
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again", "folder demo/", "file old-demo.zip"]
+    assert all_footer(fake.state) == "2 files and folders · 2 in Claude sessions"
+    fake.frame()
+    assert fake.shows(ui.key("root").child("all"))
+    // The Files side shows the same files for the same box, biggest first.
+    fake.send(.Side { side: .Files })
+    assert fake.state.box == "demo"
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    fake.send(.Side { side: .All })
+    assert fake.mixed().len() == 4
+}
+
+test "sorted by size the files come first and the sessions after them" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    fake.send(.SortBy { column: .Size })
+    assert fake.mixed() == ["folder demo/", "file old-demo.zip", "claude a demo of the parser", "claude run the demo again"]
+    // The Files side keeps its own order.
+    fake.send(.Side { side: .Files })
+    assert fake.state.files.lens.column is .Size
+    fake.send(.Side { side: .All })
+    assert fake.state.files.lens.column is .Size
+}
+
+test "filters narrow the list of both" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo type:claude" })
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again"]
+    fake.send(.Typed { text: "demo type:folders" })
+    assert fake.mixed() == ["folder demo/"]
+    fake.send(.Typed { text: "demo >100mb" })
+    assert fake.mixed() == ["folder demo/", "file old-demo.zip"]
+    fake.send(.Typed { text: "demo by:me" })
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again"]
+    // A place: the folder for files, the repo for sessions.
+    fake.send(.Typed { text: "in:demo log" })
+    assert fake.mixed() == ["claude the log is too long", "file build.log"]
+    fake.send(.Typed { text: "since:2026-12-30 demo" })
+    assert fake.mixed() == ["claude a demo of the parser"]
+    fake.send(.Typed { text: "zzz" })
+    assert fake.mixed().is_empty() && all_empty_text(fake.state) == "Nothing matches."
+}
+
+test "Return does what each kind of row does" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    // A session: the command that resumes it.
+    fake.send(.Move { by: 1 })
+    fake.send(.OpenRow)
+    assert fake.state.copy == "cd /tmp/demo && claude --resume s-1"
+    assert fake.state.files.open == ""
+    fake.state.copy = ""
+    // A file: opened.
+    fake.send(.Move { by: 2 })
+    fake.send(.OpenRow)
+    assert fake.state.files.open == "/home/me/Projects/old-demo.zip"
+    assert fake.state.copy == ""
+    fake.state.files.open = ""
+    // Cmd+Return shows a file in Finder and says why it cannot show a session.
+    fake.send(.Reveal)
+    assert fake.state.files.reveal == "/home/me/Projects/old-demo.zip"
+    fake.send(.Move { by: -3 })
+    fake.send(.Reveal)
+    assert fake.state.notice.starts_with("A session is not a file")
+    // A folder: gone into on the Files side, with its sizes.
+    fake.send(.Move { by: 2 })
+    fake.send(.OpenRow)
+    assert fake.state.side is .Files && fake.state.box == ""
+    assert fake.names() == ["build.log", "main.blood"]
+}
+
+test "the selection stays on its row when folders are still being read" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    fake.send(.Move { by: 3 })
+    assert fake.mixed()[fake.state.all.selected] == "file old-demo.zip"
+    fake.send(.Grew)
+    assert fake.mixed()[fake.state.all.selected] == "file old-demo.zip"
+}
+
+test "Cmd+3 shows the list of both and the switch has three sides" {
+    let fake = Fake.files_read()
+    fake.input(.Key { key: .Char { ch: '3' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.side is .All
+    fake.input(.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.side is .Claude
+    fake.input(.Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } })
+    assert fake.state.side is .Files
+    assert box_hint(.All) == "Search files and Claude sessions together"
+}
+
+/// A line the reader would have found in the file at `rel`.
+fn Fake.line(mut fake: Fake, rel: str, line_no: u32, lines: u32, before: str, word: str, after: str) {
+    let id = fake.state.texts.id
+    let entry = fake.entry(rel)
+    let _ = fake.state.texts.take(blood_search.files.TextNote.Line { id, entry, line: blood_search.files.TextLine { line_no, lines, before: before.clone(), word: word.clone(), after: after.clone() } })
+    fake.send(.TextGrew)
+}
+
+test "reading inside files is off until text:on is in the box" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo" })
+    assert !fake.state.parts.text && !fake.state.texts.wanted()
+    // With it off, no turn of the main loop asks the reader for anything.
+    assert !fake.state.texts.step(fake.state.files, 9000000000)
+    assert fake.state.texts.to_reader.is_empty()
+    assert split_box("demo text:on").text && split_box("demo text:on").files == "demo" && split_box("demo text:on").claude == "demo"
+    assert !split_box("demo text:off").text
+    // The button writes the word in the box; a second click takes it out.
+    fake.send(.Toggle { prefix: "text:", value: "on" })
+    assert fake.state.box == "text:on demo" && fake.state.texts.wanted()
+    fake.send(.Toggle { prefix: "text:", value: "on" })
+    assert fake.state.box == "demo" && !fake.state.texts.wanted()
+    // A word of one or two letters is in nearly every file: not read for.
+    fake.send(.Typed { text: "de text:on" })
+    assert fake.state.texts.asked && !fake.state.texts.wanted()
+    assert all_footer(fake.state).ends_with("inside files: type a word of 3 letters or more")
+}
+
+test "the files the rules allow go to the reader a quarter of a second after the last key" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo text:on" })
+    let due = fake.state.texts.due_ns
+    let _ = fake.state.texts.step(fake.state.files, due - 1)
+    assert fake.state.texts.to_reader.is_empty()
+    let _ = fake.state.texts.step(fake.state.files, due)
+    assert fake.state.texts.to_reader.len() == 1
+    let ask = fake.state.texts.to_reader[0]
+    assert ask.words == ["demo"]
+    let paths = [file.path.clone() for file in ask.files]
+    paths.sort()
+    // Not the movie, the zip, the picture or the PDF, nothing in Library,
+    // and not the log, which is 300 MB.
+    assert paths == ["/home/me/Projects/demo/main.blood", "/home/me/notes.txt"]
+    // One ask at a time: nothing more goes out until the reader answers.
+    let _ = fake.state.texts.step(fake.state.files, due + 1)
+    assert fake.state.texts.to_reader.len() == 1 && fake.state.texts.busy()
+    let id = fake.state.texts.id
+    assert fake.state.texts.take(blood_search.files.TextNote.Done { id, read: 2 })
+    assert !fake.state.texts.busy()
+    assert all_footer(fake.state).ends_with("0 files with it inside of 2 read")
+    // A new key starts over, and an answer for the old box is dropped.
+    fake.send(.Typed { text: "demos text:on" })
+    assert !fake.state.texts.take(blood_search.files.TextNote.Line { id, entry: 1, line: blood_search.files.TextLine {} })
+    assert fake.state.texts.rows.is_empty()
+}
+
+test "lines inside files are listed after the names and Return opens the file" {
+    let fake = Fake.both()
+    fake.send(.Typed { text: "demo text:on" })
+    let _ = fake.state.texts.step(fake.state.files, fake.state.texts.due_ns)
+    fake.line("Projects/demo/main.blood", 12, 3, "// the ", "demo", " starts here")
+    assert fake.mixed() == ["claude a demo of the parser", "claude run the demo again", "folder demo/", "file old-demo.zip", "text main.blood"]
+    let hit = fake.state.texts.rows[0]
+    assert text_place(fake.state, hit) == "main.blood:12" && more_lines(hit) == "+2 more lines"
+    fake.frame()
+    fake.send(.Move { by: 4 })
+    fake.send(.OpenRow)
+    assert fake.state.files.open == "/home/me/Projects/demo/main.blood"
+    fake.send(.CopyPath)
+    assert fake.state.copy == "/home/me/Projects/demo/main.blood"
+    // Going into a folder reads again, under that folder only.
+    fake.state.texts.to_reader.clear()
+    fake.send(.Go { entry: fake.entry("Pictures") })
+    assert fake.state.texts.step(fake.state.files, 1)
+    assert fake.state.texts.rows.is_empty() && fake.state.texts.to_reader.is_empty()
+}
+
+test "turning the reading on from the Files side shows the list of both" {
+    let fake = Fake.files_read()
+    fake.send(.Typed { text: "notes" })
+    fake.send(.Toggle { prefix: "text:", value: "on" })
+    assert fake.state.side is .All && fake.state.box == "text:on notes"
+    // Only folders, or only sessions: nothing to read inside.
+    fake.send(.Typed { text: "notes text:on type:folders" })
+    assert !fake.state.texts.wanted()
+    fake.send(.Typed { text: "notes text:on type:claude" })
+    assert !fake.state.texts.wanted()
+}
+
+/// The reading inside files on a real, temporary, made-up folder: the
+/// reader task, its channels and `carry_texts`, with no window. Returns
+/// the matching lines, sorted.
+fn live_texts(root: str, box: str) -> Vec<str>
+    needs { std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks }
+{
+    let fake = Fake { state: State.at("/made-up", root.clone()), scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
+    fake.state.files.tree = blood_search.files.scan_all(root, [])
+    fake.send(.Side { side: .All })
+    fake.send(.Typed { text: box.clone() })
+    let asks = std.sync.Channel.new<blood_search.files.TextAsk>(0)
+    let notes = std.sync.Channel.new<blood_search.files.TextNote>(0)
+    scope {
+        let reader = fork { blood_search.files.read_texts(asks, notes) }
+        let deadline = std.perf.now_ns() + 20000000000
+        while std.perf.now_ns() < deadline {
+            if carry_texts(mut fake.state, asks, notes) { fake.send(.TextGrew) }
+            if !fake.state.texts.busy() { break }
+            std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
+        }
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move notes)
+    let out: Vec<str> = []
+    for row in fake.state.all.rows {
+        if !row.text { continue }
+        let hit = fake.state.texts.rows[row.at.to_u64()]
+        out.push("${text_place(fake.state, hit)} ${hit.line.before}[${hit.line.word}]${hit.line.after}")
+    }
+    out.sort()
+    out.push("read ${fake.state.texts.read}")
+    out
+}
+
+test "the whole reading inside files on a real made-up folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, blood_search.files.Kernel, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("window-texts")?
+        let made = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for dir in ["code/node_modules/lib", "notes", "Library/App", ".git"] { std.sys.Fs.make_dir_all("$made/$dir")? }
+        // 200 made-up notes, so that more than one ask goes to the reader.
+        for i in 0..200 { std.sys.Fs.write("$made/notes/day-$i.md", std.bytes.of_str("nothing on day $i\n"))? }
+        std.sys.Fs.write("$made/notes/day-77.md", std.bytes.of_str("# Day 77\n\nThe Lighthouse keeper left.\n"))?
+        std.sys.Fs.write("$made/code/main.blood", std.bytes.of_str("// lighthouse\nfn main() {}\n// lighthouse again\n"))?
+        // Each of these has the word and must not be opened.
+        std.sys.Fs.write("$made/code/node_modules/lib/index.js", std.bytes.of_str("lighthouse\n"))?
+        std.sys.Fs.write("$made/Library/App/state.json", std.bytes.of_str("lighthouse\n"))?
+        std.sys.Fs.write("$made/.git/notes.txt", std.bytes.of_str("lighthouse\n"))?
+        std.sys.Fs.write("$made/.env", std.bytes.of_str("LIGHTHOUSE=1\n"))?
+        std.sys.Fs.write("$made/secrets.txt", std.bytes.of_str("lighthouse\n"))?
+        std.sys.Fs.write("$made/picture.png", std.bytes.of_str("lighthouse\n"))?
+        let root = std.sys.Fs.resolve(made)?
+        assert live_texts(root, "lighthouse text:on") == ["day-77.md:3 The [Lighthouse] keeper left.", "main.blood:1 // [lighthouse]", "read 201"]
+        // With the reading off, nothing is opened at all.
+        assert live_texts(root, "lighthouse") == ["read 0"]
+    }
+}

@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // Finding words in bytes, ignoring ASCII case, and cutting one line of
 // context around a match. Nothing here knows about JSON or files.

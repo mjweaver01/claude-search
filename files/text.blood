@@ -1,0 +1,288 @@
+namespace blood_search.files
+
+// Text inside files. Everything else in this package reads names, sizes
+// and dates only. This file is the one place that opens a file and reads
+// what is in it, and it does so only when the window asks: searching
+// inside files is off until it is turned on.
+//
+// Read in this order:
+//
+//   1. The rules: which folders are never looked in, which names are
+//      text, which names usually hold secrets.
+//   2. `Tree.texts`: walks the tree and picks the files the rules allow.
+//   3. `search_text`: finds the first line that has every word.
+//   4. `read_texts`: the task that opens the picked files, one by one.
+//
+// A file is mapped read-only, searched in memory and unmapped. Nothing is
+// written, kept or sent anywhere: what leaves this file is one line of
+// text for each file that matches.
+
+/// The biggest file that is read: 2 MB.
+pub const TEXT_MAX: u64 = 2000000
+
+/// How much of a file is checked for a zero byte. Text has none; pictures,
+/// programs and databases nearly always have one this early.
+const SNIFF: u64 = 8192
+
+/// How much of the matching line is shown before and after the word.
+const SHOWN_BEFORE: u64 = 60
+const SHOWN_AFTER: u64 = 140
+
+/// Folders that are never looked in: other people's code, version history
+/// and what a build wrote.
+const SKIPPED_FOLDERS: [str; 16] = ["node_modules", ".git", ".hg", ".svn", "build", "dist", "target", "out", ".build", ".next", ".cache", "deriveddata", "__pycache__", ".venv", "venv", "pods"]
+
+/// Folders that usually hold keys and passwords.
+const SECRET_FOLDERS: [str; 9] = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "gcloud", "keychains", ".password-store"]
+
+/// Folders that are one thing to Finder: an app, a photo library.
+const BUNDLE_ENDINGS: [str; 4] = [".app", ".photoslibrary", ".framework", ".bundle"]
+
+/// True for a folder the text search stays out of. `lower` is its name in
+/// lower case. `at_top` says the folder is directly in the folder that was
+/// scanned: there, Library is other apps' data.
+pub fn skipped_folder(lower: str, at_top: bool) -> bool {
+    if at_top && lower == "library" { return true }
+    for name in SKIPPED_FOLDERS { if lower == name { return true } }
+    for name in SECRET_FOLDERS { if lower == name { return true } }
+    for ending in BUNDLE_ENDINGS { if lower.ends_with(ending) { return true } }
+    false
+}
+
+/// Endings of code and notes.
+const TEXT_ENDINGS: [str; 70] = [
+    ".txt", ".md", ".markdown", ".rst", ".org", ".tex", ".log", ".csv", ".tsv", ".json",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".html", ".htm", ".css",
+    ".scss", ".less", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte",
+    ".py", ".rb", ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".m",
+    ".mm", ".swift", ".java", ".kt", ".scala", ".cs", ".php", ".pl", ".lua", ".sh",
+    ".bash", ".zsh", ".fish", ".sql", ".r", ".jl", ".hs", ".ex", ".exs", ".erl",
+    ".clj", ".elm", ".dart", ".zig", ".nim", ".blood", ".gradle", ".proto", ".graphql", ".tf",
+]
+
+/// Whole names of text files that have no ending.
+const TEXT_NAMES: [str; 9] = ["makefile", "dockerfile", "readme", "license", "changelog", "todo", "notes", "gemfile", "rakefile"]
+
+/// Endings of text that a program wrote and nobody reads.
+const MACHINE_ENDINGS: [str; 5] = ["-lock.json", ".lock", ".min.js", ".min.css", ".map"]
+
+/// True when a file with this name, in lower case, is code or notes.
+pub fn is_text_name(lower: str) -> bool {
+    for ending in MACHINE_ENDINGS { if lower.ends_with(ending) { return false } }
+    for ending in TEXT_ENDINGS { if lower.ends_with(ending) { return true } }
+    for name in TEXT_NAMES { if lower == name { return true } }
+    false
+}
+
+const SECRET_ENDINGS: [str; 10] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx", ".asc", ".gpg", ".ovpn"]
+const SECRET_WORDS: [str; 8] = ["credential", "secret", "password", "passwd", "token", "apikey", "api_key", "private"]
+const SECRET_NAMES: [str; 7] = [".netrc", ".npmrc", ".pypirc", ".htpasswd", ".pgpass", "authorized_keys", "known_hosts"]
+
+/// True when a file with this name, in lower case, usually holds keys or
+/// passwords. Such a file is never opened, whatever its ending.
+pub fn holds_secrets(lower: str) -> bool {
+    if lower.starts_with(".env") || lower.starts_with("id_") { return true }
+    for ending in SECRET_ENDINGS { if lower.ends_with(ending) { return true } }
+    for name in SECRET_NAMES { if lower == name { return true } }
+    for word in SECRET_WORDS { if lower.contains(word) { return true } }
+    false
+}
+
+/// Where a walk over the tree has got to: the entries still to visit.
+pub struct TextWalk { stack: Vec<u32> = [] }
+
+/// A walk over everything inside `folder`.
+pub fn TextWalk.under(tree: Tree, folder: u32) -> TextWalk {
+    TextWalk { stack: [tree.entries[folder.to_u64()].child] }
+}
+
+pub fn TextWalk.done(walk: TextWalk) -> bool { walk.stack.is_empty() }
+
+/// Goes on with the walk: visits at most `visits` entries and adds the
+/// files that may be read to `out`, until it holds `want`. `since` keeps
+/// only files changed at or after that time; 0 keeps all.
+///
+/// A folder the rules skip is not gone into, so nothing inside it is even
+/// looked at. The walk holds entry numbers, which stay good while the tree
+/// changes: a removed entry is marked DEAD and passed over.
+pub fn Tree.texts(tree: Tree, mut walk: TextWalk, visits: u64, want: u64, since: u32, mut out: Vec<u32>) {
+    let left = visits
+    while left > 0 && out.len() < want {
+        let e = walk.stack.pop() catch { std.NotFound { .. } => return }
+        if e == NONE { continue }
+        left -= 1
+        let entry = tree.entries[e.to_u64()]
+        // The rest of the same folder comes after this entry.
+        if entry.next != NONE { walk.stack.push(entry.next) }
+        if (entry.flags & (DEAD | LINK)) != 0 { continue }
+        if (entry.flags & DIR) != 0 {
+            if entry.child == NONE || (entry.flags & (CLOUD | AWAY | UNREAD)) != 0 { continue }
+            if !skipped_folder(std.text.ascii_lower_str(tree.name(e)), entry.parent == 0) { walk.stack.push(entry.child) }
+            continue
+        }
+        if entry.len == 0 || entry.len > TEXT_MAX || entry.mtime < since { continue }
+        let lower = std.text.ascii_lower_str(tree.name(e))
+        if is_text_name(lower) && !holds_secrets(lower) { out.push(e) }
+    }
+}
+
+/// The first matching line of a file, cut into the piece before the word,
+/// the word as the file spells it, and the piece after.
+@derive(Eq, Show)
+pub struct TextLine {
+    /// The line's number, from 1.
+    line_no: u32 = 0,
+    /// How many lines of the file match.
+    lines: u32 = 0,
+    before: str = "",
+    word: str = "",
+    after: str = "",
+}
+
+/// Finds the lines of `data` that have every word, in any case. `words`
+/// are in lower case and not empty. `lower` is a buffer to work in, kept
+/// between files so that it is not made again for each.
+///
+/// Nothing is found in a file with a zero byte near its start: that is not
+/// text, whatever its name says.
+pub fn search_text(data: [u8], words: [str], mut lower: std.bytes.Bytes) -> Option<TextLine> {
+    if words.is_empty() || data.is_empty() { return .None }
+    let sniff = std.num.min(data.len(), SNIFF)
+    if std.bytes.find_byte(data, 0, sniff, 0) < sniff { return .None }
+    // A copy in lower case, so that the exact search, which is the fast
+    // one, finds any case.
+    lower.clear()
+    for byte in data { lower.push_byte(std.text.ascii_lower(byte)) }
+    let low = lower.view_of()
+    let key = longest(words)
+    let word = std.bytes.of_str(words[key])
+    let found = TextLine {}
+    let at: u64 = 0
+    // Where the line count has got to: `counted` newlines before `counted_to`.
+    let counted: u32 = 0
+    let counted_to: u64 = 0
+    while at < low.len {
+        at = std.bytes.find(low, at, low.len, word)
+        if at == low.len { break }
+        let from = at
+        while from > 0 && low[from - 1] != '\n' { from -= 1 }
+        let to = std.bytes.find_byte(low, at, low.len, '\n')
+        if has_others(low, from, to, words, key) {
+            found.lines += 1
+            if found.lines == 1 {
+                while counted_to < from {
+                    counted_to = std.bytes.find_byte(low, counted_to, from, '\n')
+                    if counted_to < from {
+                        counted += 1
+                        counted_to += 1
+                    }
+                }
+                found.line_no = counted + 1
+                let shown_from = std.num.max(from, at - std.num.min(at, SHOWN_BEFORE))
+                found.before = shown(data, shown_from, at, shown_from == from)
+                if shown_from > from { found.before = "…${found.before}" }
+                found.word = shown(data, at, at + word.len(), false)
+                found.after = shown(data, at + word.len(), std.num.min(to, at + word.len() + SHOWN_AFTER), false)
+            }
+        }
+        at = to + 1
+    }
+    if found.lines == 0 { .None } else { .Some(found) }
+}
+
+/// True for a byte in the middle of a character (UTF-8).
+fn mid_char(byte: u8) -> bool { (byte & 0xc0) == 0x80 }
+
+/// `data[from..to]` as text to show: cut on whole characters, with tabs
+/// and other control bytes as spaces. `line_start` says the piece starts
+/// where its line does: then the spaces the line starts with are left
+/// out. The piece before the word that starts later was cut, and says so
+/// with "…".
+fn shown(data: [u8], from: u64, to: u64, line_start: bool) -> str {
+    let a = from
+    let b = to
+    while a < b && mid_char(data[a]) { a += 1 }
+    while b > a && b < data.len && mid_char(data[b]) { b -= 1 }
+    if line_start { while a < b && (data[a] == ' ' || data[a] == '\t') { a += 1 } }
+    let out = std.bytes.Bytes.new()
+    for i in a..b {
+        let byte = data[i]
+        out.push_byte(if byte < 0x20 || byte == 0x7f { ' ' } else { byte })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// One file to read: its entry in the window's tree, and its path.
+pub struct TextFile { entry: u32, path: str }
+
+/// What the window asks the reader for: look in these files for a line
+/// with every word. A higher `id` than before means the box changed and
+/// the files of the older asks no longer matter.
+pub struct TextAsk { id: u32, words: Vec<str>, files: Vec<TextFile> }
+
+/// What the reader tells the window.
+pub enum TextNote {
+    /// A file matches: its first matching line.
+    Line { id: u32, entry: u32, line: TextLine },
+    /// The files of one ask are done with. `read` of them were opened.
+    Done { id: u32, read: u32 },
+}
+
+/// The reader: takes asks until the channel closes, and answers each with
+/// the matching lines and one `Done`.
+///
+/// Before each file it looks for a newer ask. When there is one it drops
+/// the files it still has: what they hold is no longer wanted.
+pub fn read_texts(asks: std.sync.Channel<TextAsk>, notes: std.sync.Channel<TextNote>) needs { std.os.Libc } {
+    let waiting: Vec<TextAsk> = []
+    let lower = std.bytes.Bytes.new()
+    loop {
+        let ask = if waiting.is_empty() {
+            asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+        } else {
+            waiting.pop() catch { std.NotFound { .. } => break }
+        }
+        let read: u32 = 0
+        for file in ask.files {
+            if asks.try_recv() is .Ok(newer) {
+                waiting.push(move newer)
+                break
+            }
+            let searched = search_file(file.path, ask.words, mut lower)
+            if searched.opened { read += 1 }
+            if searched.line is .Some(line) { let _ = notes.send(TextNote.Line { id: ask.id, entry: file.entry, line }) }
+        }
+        let _ = notes.send(TextNote.Done { id: ask.id, read })
+    }
+}
+
+/// What reading one file gave.
+pub struct Searched { opened: bool = false, line: Option<TextLine> = .None }
+
+/// Searches the file at `path`. A file that cannot be read gives nothing.
+pub fn search_file(path: str, words: [str], mut lower: std.bytes.Bytes) -> Searched needs { std.os.Libc } {
+    // First ask about the file without opening it. It may have changed
+    // since it was listed, and three things mean it is left alone: it is
+    // no longer an ordinary file (a link is not followed), it has grown
+    // past the limit, or it is kept in iCloud and not on this Mac.
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let ok = try {
+        let st = cwd.fstatat_bytes(std.bytes.of_str(path), std.os.AT_SYMLINK_NOFOLLOW)?
+        let meta = std.sys.stat_meta(st)
+        meta.kind is .File && meta.len > 0 && meta.len <= TEXT_MAX && (std.sys.stat_flags(st) & SF_DATALESS) == 0
+    } catch { std.os.Errno { .. } => false }
+    let _ = std.os.DirFd.into_raw(move cwd)
+    if !ok { return Searched {} }
+    search_mapped(path, words, mut lower) catch { std.os.Errno { .. } => Searched {} }
+}
+
+/// Maps the file read-only, searches it in memory and unmaps it again.
+fn search_mapped(path: str, words: [str], mut lower: std.bytes.Bytes) -> Searched needs { std.os.Libc } fails { std.os.Errno } {
+    let map = std.os.mmap_ro(path)?
+    // The file was within the limit a moment ago. Should it have grown
+    // since, what is past the limit is not looked at.
+    let data = map.view_of()
+    let line = search_text(data[0..std.num.min(data.len(), TEXT_MAX)], words, mut lower)
+    std.ReadMap.close(move map)?
+    Searched { opened: true, line }
+}

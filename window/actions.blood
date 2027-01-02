@@ -1,0 +1,324 @@
+namespace blood_search.window
+
+// Actions: `on` changes the State for one Msg. It reads no files and asks
+// for no services, so the tests can call it without a window. Work that
+// needs the disk or the clipboard is left as a note for the main loop.
+
+/// Changes the state for one message. It reads no files and asks for no
+/// services, so the tests can call it without a window.
+pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // What belongs to every side comes first: the switch, the box and the
+    // chips that write into it, and what the main loop reports.
+    let rest = match move msg {
+        .Side { side } => {
+            show_side(mut state, side)
+            cmds.focus(box_id())
+            return
+        }
+        .Tick => {
+            state.files.tick(std.perf.now_ns())
+            return
+        }
+        .Grew => {
+            if !(state.side is .Claude) { state.files.show() }
+            if state.side is .All { mix(mut state, true) }
+            return
+        }
+        .TextGrew => {
+            if state.side is .All { mix(mut state, true) }
+            return
+        }
+        .Opened { problem } => {
+            state.notice = problem
+            return
+        }
+        .Typed { text } => {
+            set_box(mut state, move text)
+            return
+        }
+        .Toggle { prefix, value } => {
+            set_box(mut state, toggled(state.box, prefix, value))
+            cmds.focus(box_id())
+            return
+        }
+        .ClearFilters => {
+            set_box(mut state, without_filters(state.box))
+            cmds.focus(box_id())
+            return
+        }
+        .OnlySize { word } => {
+            set_box(mut state, blood_search.files.with_size(state.box, word))
+            cmds.focus(box_id())
+            return
+        }
+        .OnlyKind { kind } => {
+            let token = match kind {
+                .All => "",
+                .Files => "type:files",
+                .Folders => "type:folders",
+            }
+            set_box(mut state, with_word(state.box, "type:", token))
+            cmds.focus(box_id())
+            return
+        }
+        .Escape => {
+            if state.box.is_empty() { cmds.quit() } else { set_box(mut state, "") }
+            return
+        }
+        other => other,
+    }
+    // Then the shown side takes its messages. What is left over is the
+    // Claude side's, whichever side is shown: sessions are read and kept
+    // up to date behind the other two.
+    let mine = match state.side {
+        .Files => {
+            let .Some(left) = on_files(mut state, move rest, mut cmds) else { return }
+            left
+        }
+        .All => {
+            let .Some(not_all) = on_all(mut state, move rest, mut cmds) else { return }
+            let .Some(left) = on_files(mut state, move not_all, mut cmds) else {
+                mix(mut state, false)
+                return
+            }
+            left
+        }
+        .Claude => rest,
+    }
+    on_claude(mut state, move mine, mut cmds)
+    if state.side is .All { mix(mut state, true) }
+}
+
+/// Puts `text` in the box and shows what it finds, from the top.
+pub fn set_box(mut state: State, move text: str) {
+    state.parts = split_box(text)
+    state.box = text
+    state.query = state.parts.claude.clone()
+    state.files.lens.query = state.parts.files.clone()
+    state.notice = ""
+    // What to read inside files for, when that is on: the files search's
+    // words, for files that may still be listed.
+    let was_on = state.texts.asked
+    let asked = blood_search.files.read_box(state.parts.files, state.files.zone_s)
+    let inside = state.parts.text && !asked.nothing && !(asked.kind is .Folders)
+    state.texts.ask(inside, move asked.words, asked.since, std.perf.now_ns())
+    // The matching lines are listed with everything else, so turning the
+    // reading on from the Files side shows that list.
+    if inside && !was_on && state.side is .Files {
+        show_side(mut state, .All)
+        return
+    }
+    renew(mut state)
+}
+
+/// Works out what the shown side shows, from the top. The other sides are
+/// worked out when they are switched to.
+fn renew(mut state: State) {
+    match state.side {
+        .Files => state.files.show_from_top(),
+        .Claude => search(mut state),
+        .All => {
+            search(mut state)
+            state.files.show_from_top()
+            mix(mut state, false)
+        }
+    }
+}
+
+/// Switches to `side`. The list of both sorts newest first until a heading
+/// is clicked, the Files side biggest first: each keeps its own order.
+fn show_side(mut state: State, side: Side) {
+    if state.side == side { return }
+    let lens_order = Order { column: state.files.lens.column, flipped: state.files.lens.flipped }
+    if state.side is .All {
+        state.files.lens.column = state.all.files_order.column
+        state.files.lens.flipped = state.all.files_order.flipped
+        state.all.order = lens_order
+    }
+    if side is .All {
+        state.all.files_order = lens_order
+        state.files.lens.column = state.all.order.column
+        state.files.lens.flipped = state.all.order.flipped
+    }
+    state.side = side
+    state.notice = ""
+    renew(mut state)
+}
+
+/// The Claude side's messages.
+fn on_claude(mut state: State, move mine: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move mine {
+        .Started => {
+            cmds.focus(box_id())
+            state.reload = true
+            state.files.start(std.perf.now_ns())
+        }
+        .Wheel { dy } => { let _ = state.list.scroll_by(dy) }
+        .Resized { height } => {
+            state.window_h = height
+            fit(mut state)
+        }
+        .Titlebar { top } => {
+            state.titlebar = top
+            fit(mut state)
+        }
+        .Move { by } => {
+            state.notice = ""
+            select(mut state, state.selected.to_i64() + by)
+        }
+        .Pick { row } => {
+            state.notice = ""
+            select(mut state, row.to_i64())
+            // The click took the cursor out of the box: put it back.
+            cmds.focus(box_id())
+        }
+        .Copy => copy(mut state),
+        .Copied { ok } => state.notice = if ok { "Copied" } else { "Could not reach the clipboard" },
+        .Reload => {
+            state.notice = "Reading sessions…"
+            state.reload = true
+        }
+        .Loaded { took_ns } => {
+            state.ready = true
+            state.load_ns = took_ns
+            state.notice = ""
+            state.chart = Chart.over(state.corpus)
+            state.hover = -1
+            search(mut state)
+        }
+        .Look => { if state.ready { state.look = true } }
+        .Refreshed { anchor } => refresh(mut state, anchor),
+        .Today { day } => state.today = day,
+        .Hover { bar } => state.hover = bar,
+        .Bar { bar } => {
+            // The newest result in that bar, when the bar has one.
+            if bar < state.chart.first.len() && state.chart.first[bar] != NO_RESULT {
+                state.notice = ""
+                select(mut state, state.chart.first[bar].to_i64())
+            }
+            cmds.focus(box_id())
+        }
+        .System { dark } => { if !state.pinned { state.dark = dark } }
+        .FlipTheme => {
+            state.dark = !state.dark
+            state.pinned = true
+        }
+        // Files messages that arrive while the Claude side is shown, and
+        // the ones handled before this.
+        _ => {}
+    }
+}
+
+/// The room above the search box: 12 points, or enough to clear the Mac's
+/// title bar with 4 points to spare.
+pub fn top_pad(state: State) -> f32 {
+    std.num.max(12.0, state.titlebar + 4.0)
+}
+
+/// Works out how tall the list is from the window's height, and keeps the
+/// selected row in view.
+fn fit(mut state: State) {
+    state.view_h = std.num.max(state.window_h - CHROME_H - (top_pad(state) - 12.0), ROW_H)
+    state.list.view = ui.engine.height_units(state.view_h)
+    reveal(mut state)
+    state.files.fit(state.window_h, top_pad(state))
+    fit_all(mut state)
+}
+
+/// The search box, named by the keys on the way down to it.
+pub fn box_id() -> ui.Id { ui.key("root").child("bar").child("q") }
+
+/// Selects row `row`, kept inside the list, and scrolls it into view.
+fn select(mut state: State, row: i64) {
+    if state.hits.is_empty() { return }
+    state.selected = std.num.clamp(row, 0, state.hits.len().to_i64() - 1).to_u64()
+    reveal(mut state)
+}
+
+/// Scrolls the list just far enough to show the selected row. `scroll_to`
+/// and `offset` count in 1/64 of a point, like the row heights.
+fn reveal(mut state: State) {
+    let top = state.selected.to_i64() * ui.engine.units(ROW_H)
+    let bottom = top + ui.engine.units(ROW_H)
+    let offset = state.list.offset()
+    if top < offset {
+        let _ = state.list.scroll_to(top)
+    } else if bottom > offset + state.list.view {
+        let _ = state.list.scroll_to(bottom - state.list.view)
+    }
+}
+
+/// Return: leaves the resume command in `state.copy` for the main loop. A
+/// prompt that is only in history has no session left, so nothing is copied.
+fn copy(mut state: State) {
+    let .Some(hit) = state.chosen() else { return }
+    if state.corpus.messages[hit.message.to_u64()].source is .History {
+        state.notice = "No session left to resume: nothing copied"
+        return
+    }
+    state.copy = resume_of(state, hit)
+}
+
+/// Searches the text in memory for what is in the box, and times it.
+pub fn search(mut state: State) {
+    let started = std.perf.now_ns()
+    let asked = read_query(state.query)
+    state.words = asked.words
+    state.filter = asked.filter
+    state.problem = asked.problem
+    let listed = !state.words.is_empty() || state.filter.any()
+    if state.words.is_empty() {
+        // Filters alone list every message they let through.
+        if listed { state.corpus.browse(state.filter, mut state.hits) } else { state.hits.clear() }
+    } else {
+        state.corpus.search(state.words, state.filter, mut state.hits)
+    }
+    state.selected = 0
+    state.list = list_of(state.hits.len(), state.view_h)
+    let what: Counting = if !listed { .Everything } else if state.words.is_empty() { .Messages } else { .Matches }
+    state.chart.count(state.corpus, state.hits, what)
+    state.search_ns = std.perf.now_ns() - started
+}
+
+/// The result that is selected, named by things that stay the same when
+/// sessions are read again: its time, its session, and which piece of the
+/// message matched. Message numbers do not stay the same.
+@derive(Eq, Show)
+pub struct Anchor { found: bool = false, when_ms: i64 = 0, session: str = "", piece: u32 = 0 }
+
+pub fn State.anchor(state: State) -> Anchor {
+    let .Some(hit) = state.chosen() else { return Anchor {} }
+    let message = state.corpus.messages[hit.message.to_u64()]
+    Anchor {
+        found: true,
+        when_ms: message.when_ms,
+        session: state.corpus.sessions[message.session.to_u64()].clone(),
+        piece: hit.piece - message.first_piece,
+    }
+}
+
+/// New sessions arrived and `state.corpus` is already the new one. Searches
+/// again, then puts the selection back on the same result and moves the list
+/// by as many rows as were added above it, so nothing on screen jumps.
+fn refresh(mut state: State, anchor: Anchor) {
+    let was_selected = state.selected.to_i64()
+    let was_offset = state.list.offset()
+    let was_ns = state.search_ns
+    state.chart = Chart.keeping(state.corpus, state.chart.names)
+    search(mut state)
+    state.search_ns = was_ns
+    if state.hits.is_empty() { return }
+    let now = std.num.min(was_selected, state.hits.len().to_i64() - 1)
+    if anchor.found {
+        for i in 0..state.hits.len() {
+            let hit = state.hits[i]
+            let message = state.corpus.messages[hit.message.to_u64()]
+            if message.when_ms == anchor.when_ms && hit.piece - message.first_piece == anchor.piece && state.corpus.sessions[message.session.to_u64()] == anchor.session {
+                now = i.to_i64()
+                break
+            }
+        }
+    }
+    state.selected = now.to_u64()
+    let _ = state.list.scroll_to(std.num.max(was_offset + (now - was_selected) * ui.engine.units(ROW_H), 0))
+}

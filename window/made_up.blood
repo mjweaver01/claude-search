@@ -1,0 +1,100 @@
+namespace blood_search.window
+
+// A made-up home folder of any size, for the pictures, the timings and the
+// tests. Nothing here reads a disk: the tree is filled the way the scanner
+// fills it, one folder's listing at a time.
+
+const TOP_FOLDERS: [str; 8] = ["Movies", "Projects", "Library", "Pictures", "Music", "Archive", "Games", "Notes"]
+const FOLDER_WORDS: [str; 12] = ["demo", "drafts", "build", "cache", "exports", "old", "shared", "assets", "logs", "backup", "src", "data"]
+const FILE_WORDS: [str; 12] = ["report", "holiday", "invoice", "render", "notes", "track", "scan", "backup", "photo", "video", "index", "draft"]
+
+/// Second words. Most names get one, so that a word is in a few names in
+/// a hundred, as on a real disk, and not in one name in twelve.
+const MORE_WORDS: [str; 40] = ["alpha", "berlin", "cello", "delta", "ember", "fjord", "garden", "harbor", "island", "jungle", "kettle", "lantern", "meadow", "nectar", "orchid", "pepper", "quartz", "river", "saddle", "timber", "umbra", "velvet", "willow", "xenon", "yonder", "zephyr", "amber", "birch", "copper", "dune", "eagle", "flint", "granite", "hazel", "ivory", "jasper", "koala", "lotus", "maple", "nickel"]
+const ENDINGS: [str; 10] = [".pdf", ".mov", ".png", ".txt", ".zip", ".log", ".blood", ".json", ".wav", ".db"]
+
+/// How many files and folders one made-up folder holds at most.
+const FILES_IN_A_FOLDER: u64 = 40
+const FOLDERS_IN_A_FOLDER: u64 = 6
+
+/// Dec 31, 2026, the newest date a made-up thing carries, in seconds.
+const NEWEST: u64 = 1798675200
+
+/// The next number of a fixed made-up sequence. The same `count` always
+/// gives the same tree.
+@overflow(wrap)
+fn next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+/// A made-up size: most files are small and a few are very big, as on a
+/// real disk.
+fn made_up_size(mut seed: u64) -> u64 {
+    let roll = next(mut seed) % 1000
+    let base = 500 + next(mut seed) % 9000
+    if roll < 600 { return base }
+    if roll < 900 { return base * 100 }
+    if roll < 990 { return base * 10000 }
+    if roll < 998 { return base * 100000 }
+    base * 500000
+}
+
+/// A tree of about `count` made-up things under `/Users/me`.
+pub fn made_up_tree(count: u64) -> blood_search.files.Tree {
+    let tree = blood_search.files.Tree.new("/Users/me")
+    let seed: u64 = 20261231
+    let wanted: Vec<u32> = []
+    tree.expect(1, 0)
+    // Folders still to fill, by the number their listing carries.
+    let last: u32 = 1
+    let at: u32 = 1
+    let made: u64 = 0
+    while at <= last {
+        let listing = blood_search.files.Listing.empty(at, .Read)
+        let top = at == 1
+        let left = if count > made { count - made } else { 0 }
+        let folders = if top { std.num.min(TOP_FOLDERS.len(), left) } else { std.num.min(next(mut seed) % (FOLDERS_IN_A_FOLDER + 1), left / 8) }
+        for i in 0..folders {
+            let name = if top { TOP_FOLDERS[i].clone() } else { "${FOLDER_WORDS[next(mut seed) % FOLDER_WORDS.len()]}-$i" }
+            last += 1
+            add_thing(mut listing, name, blood_search.files.DIR, 0, mut seed, last)
+        }
+        let files = std.num.min(if top { 6 } else { 1 + next(mut seed) % FILES_IN_A_FOLDER }, left - folders)
+        for i in 0..files {
+            let second = next(mut seed) % (MORE_WORDS.len() + 8)
+            let first = if second < MORE_WORDS.len() { "${MORE_WORDS[second]}-" } else { "" }
+            let name = "$first${FILE_WORDS[next(mut seed) % FILE_WORDS.len()]}-${2020 + next(mut seed) % 7}-$i${ENDINGS[next(mut seed) % ENDINGS.len()]}"
+            add_thing(mut listing, name, 0, made_up_size(mut seed), mut seed, 0)
+        }
+        made += folders + files
+        tree.merge(listing, mut wanted)
+        at += 1
+    }
+    tree
+}
+
+fn add_thing(mut listing: blood_search.files.Listing, name: str, flags: u16, size: u64, mut seed: u64, ticket: u32) {
+    listing.found.push(blood_search.files.Found {
+        name_at: listing.names.len().to_u32(),
+        name_len: name.len().to_u16(),
+        flags,
+        // Space on disk comes in blocks of 4096 bytes.
+        disk: (size + 4095) / 4096 * 4096,
+        len: size,
+        mtime: (NEWEST - next(mut seed) % 90000000).to_u32(),
+        ino: 0,
+        ticket,
+    })
+    listing.names.push_str(name)
+}
+
+/// The Files side over a made-up tree, as if it had just been read.
+pub fn Files.made_up(count: u64) -> Files {
+    let files = Files.new("/Users/me")
+    files.tree = made_up_tree(count)
+    files.epoch = 1
+    files.first_ns = 40000000
+    files.home_ns = 1300000000
+    files
+}

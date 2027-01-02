@@ -1,0 +1,165 @@
+namespace blood_search.files
+
+// Text inside files, on made-up text and made-up trees in a temporary
+// folder. Nothing here opens a file of yours.
+
+fn find_in(text: str, words: [str]) -> Option<TextLine> {
+    let lower = std.bytes.Bytes.new()
+    search_text(std.bytes.of_str(text), words, mut lower)
+}
+
+test "code and notes are text, and what a program wrote is not" {
+    assert is_text_name("notes.md") && is_text_name("main.blood") && is_text_name("makefile") && is_text_name("app.tsx")
+    assert !is_text_name("photo.png") && !is_text_name("movie.mov") && !is_text_name("archive.zip") && !is_text_name("noending")
+    assert !is_text_name("package-lock.json") && !is_text_name("cargo.lock") && !is_text_name("app.min.js")
+}
+
+test "names that usually hold secrets are never text to read" {
+    assert holds_secrets(".env") && holds_secrets(".env.local") && holds_secrets("id_rsa") && holds_secrets("id_ed25519.pub")
+    assert holds_secrets("server.pem") && holds_secrets("deploy.key") && holds_secrets("credentials.json")
+    assert holds_secrets("my-passwords.txt") && holds_secrets("api_key.md") && holds_secrets(".netrc") && holds_secrets("token.txt")
+    assert !holds_secrets("notes.md") && !holds_secrets("environment.md") && !holds_secrets("keyboard.txt")
+}
+
+test "folders of other people's code, history, builds and keys are stayed out of" {
+    assert skipped_folder("node_modules", false) && skipped_folder(".git", false) && skipped_folder("build", false) && skipped_folder("dist", false)
+    assert skipped_folder(".ssh", false) && skipped_folder(".aws", false) && skipped_folder("demo.app", false) && skipped_folder("photos.photoslibrary", false)
+    // Library is other apps' data only at the top.
+    assert skipped_folder("library", true) && !skipped_folder("library", false)
+    assert !skipped_folder("src", false) && !skipped_folder("notes", true)
+}
+
+test "the first line with every word is found, with its number and the count" {
+    let text = "first line\nthe Parser reads a line\nnothing here\n  the parser stops, the PARSER waits\nparser again"
+    let found = find_in(text, ["parser"]) ?? TextLine {}
+    assert found.line_no == 2 && found.lines == 3
+    assert found.before == "the " && found.word == "Parser" && found.after == " reads a line"
+    // Every word has to be on the same line.
+    found = find_in(text, ["parser", "stops"]) ?? TextLine {}
+    assert found.line_no == 4 && found.lines == 1
+    assert found.before == "the " && found.word == "parser" && found.after == " stops, the PARSER waits"
+    assert find_in(text, ["parser", "first"]) is .None
+    assert find_in(text, ["zebra"]) is .None
+    assert find_in("", ["parser"]) is .None
+}
+
+test "a long line is cut around the word, on whole characters" {
+    let long = ""
+    for _ in 0..30 { long.push("é-") }
+    let text = "${long}needle$long"
+    let found = find_in(text, ["needle"]) ?? TextLine {}
+    assert found.line_no == 1 && found.word == "needle"
+    // 60 bytes before: twenty "é-", cut on a character, marked as cut.
+    assert found.before.starts_with("…") && found.before.ends_with("é-")
+    assert found.before.len() <= 60 + "…".len()
+    assert found.after.len() <= 140 && found.after.starts_with("é-")
+    // A tab shows as a space and a Windows line end is not shown as a box.
+    found = find_in("\tkey\tneedle\tend\r\nnext", ["needle"]) ?? TextLine {}
+    assert found.before == "key " && found.after == " end "
+}
+
+test "a file with a zero byte is not text" {
+    let data: Vec<u8> = ['n', 'e', 'e', 'd', 'l', 'e', 0, 'x']
+    let lower = std.bytes.Bytes.new()
+    assert search_text(data, ["needle"], mut lower) is .None
+}
+
+/// The names the walk picks under the root, in the order it picks them.
+fn picked(tree: Tree, since: u32) -> Vec<str> {
+    let walk = TextWalk.under(tree, 0)
+    let out: Vec<u32> = []
+    while !walk.done() { tree.texts(mut walk, 3, 1000, since, mut out) }
+    let names = [tree.name(e) for e in out]
+    names.sort()
+    names
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// A made-up project folder with things the text search must not open.
+fn made_up_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["src", "node_modules/lib", ".git", "build", "Library/App", ".ssh", "notes/Library"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    put("$root/src/main.blood", "fn main() {\n    // the needle is here\n}\n")?
+    put("$root/notes/Library/ideas.md", "one\ntwo needle\nthree NEEDLE\n")?
+    put("$root/readme", "no such word\n")?
+    // Each of these has the word and must not be read.
+    put("$root/node_modules/lib/index.js", "needle\n")?
+    put("$root/.git/config.txt", "needle\n")?
+    put("$root/build/out.txt", "needle\n")?
+    put("$root/Library/App/data.txt", "needle\n")?
+    put("$root/.ssh/notes.txt", "needle\n")?
+    put("$root/.env", "NEEDLE=1\n")?
+    put("$root/passwords.txt", "needle\n")?
+    put("$root/picture.png", "needle\n")?
+    put("$root/empty.txt", "")?
+    // Over 2 MB.
+    std.sys.Fs.write("$root/big.txt", Vec.filled<u8>(2000001, 'n'))?
+}
+
+test "the walk picks code and notes and stays out of the rest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("text-walk")?
+        let root = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        made_up_project(root)?
+        let tree = scan_all(root, [])
+        assert picked(tree, 0) == ["ideas.md", "main.blood", "readme"]
+        // A date far ahead leaves nothing.
+        assert picked(tree, 4000000000).is_empty()
+        // A removed file is passed over.
+        tree.remove(at(tree, "readme"))
+        assert picked(tree, 0) == ["ideas.md", "main.blood"]
+    }
+}
+
+test "the reader opens the picked files and answers with the matching lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Kernel, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("text-read")?
+        let root = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        made_up_project(root)?
+        std.sys.Fs.symlink("$root/passwords.txt", "$root/link.txt")?
+        let tree = scan_all(root, [])
+        let walk = TextWalk.under(tree, 0)
+        let picked: Vec<u32> = []
+        tree.texts(mut walk, 1000, 1000, 0, mut picked)
+        let files = [TextFile { entry: e, path: tree.path(e) } for e in picked]
+        // The reader checks each file again before it opens it: a link, a
+        // file that is gone and a file that grew past the limit are left.
+        files.push(TextFile { entry: 9001, path: "$root/link.txt" })
+        files.push(TextFile { entry: 9002, path: "$root/gone.txt" })
+        files.push(TextFile { entry: 9003, path: "$root/big.txt" })
+        let asks = std.sync.Channel.new<TextAsk>(0)
+        let notes = std.sync.Channel.new<TextNote>(0)
+        let lines: Vec<str> = []
+        let read: u32 = 0
+        scope {
+            let reader = fork { read_texts(asks, notes) }
+            let _ = asks.send(TextAsk { id: 7, words: ["needle"], files })
+            let waiting = true
+            while waiting {
+                let note = notes.recv() catch { std.sync.ChannelClosed { .. } => TextNote.Done { id: 0, read: 0 } }
+                match note {
+                    .Line { id, entry, line } => {
+                        assert id == 7
+                        lines.push("${tree.name(entry)}:${line.line_no} ${line.before}[${line.word}]${line.after} (${line.lines})")
+                    }
+                    .Done { read: opened, .. } => {
+                        read = opened
+                        waiting = false
+                    }
+                }
+            }
+            std.sync.Channel.close(asks)
+            std.tasks.Task.join_ok(move reader)
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move notes)
+        lines.sort()
+        assert lines == ["ideas.md:2 two [needle] (2)", "main.blood:2 // the [needle] is here (1)"]
+        // Three files were opened: the two that match and the readme.
+        assert read == 3
+    }
+}

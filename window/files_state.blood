@@ -1,0 +1,435 @@
+namespace blood_search.window
+
+// The Files side of the window: what takes the space under my home folder.
+// Read this file top to bottom:
+//   Files        what this side remembers between frames
+//   start, take  the reading: what to ask the background tasks for, and
+//                what to do with each answer
+//   show         the rows on screen, worked out again
+//   on_files     changes the Files for one Msg
+// files_draw.blood turns it into boxes and text. The reading itself is in
+// the `files` package: nothing here touches the disk. The main loop carries
+// the asks out and the answers in.
+
+/// The height of one row of the Files list, in points.
+pub const FILE_ROW_H: f32 = 26.0
+
+/// Everything above and below the Files list: 12 padding, the 34 box, the
+/// 22 path line, the 22 chips, the 20 headings, the 16 footer, five gaps of
+/// 8, 12 padding.
+const FILES_CHROME_H: f32 = 178.0
+
+/// The widths of the columns right of the name.
+const SIZE_W: f32 = 230.0
+const ITEMS_W: f32 = 90.0
+const CHANGED_W: f32 = 96.0
+
+/// The sizes the buttons under the box stand for, in bytes.
+const SIZE_100_MB: u64 = 100000000
+const SIZE_1_GB: u64 = 1000000000
+
+/// How many times in a row the window reads everything again by itself
+/// after changes were missed, before it leaves that to Cmd+R.
+const FRESH_READS: u64 = 2
+
+/// Where the reading is.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Nothing is being read.
+    Resting,
+    /// The home folder, without the folders macOS asks about.
+    Home,
+    /// One folder macOS may ask about. A person may be deciding right now.
+    Asking,
+}
+
+/// A folder that is read by itself, after everything else, because macOS
+/// may ask before it lets the window in.
+pub struct Gated {
+    path: str,
+    /// What the footer calls it: "Documents".
+    label: str,
+    /// Stop after two long waits: more questions than that go behind a button.
+    careful: bool = false,
+}
+
+pub struct Files {
+    /// My home folder, as the disk itself spells it.
+    home: str,
+    /// What is shown.
+    tree: blood_search.files.Tree,
+    /// Which reading the tree belongs to. Answers to an older one are dropped.
+    epoch: u32 = 0,
+    /// A fresh tree being read to take the place of `tree`, while `renewing`.
+    next: blood_search.files.Tree,
+    renewing: bool = false,
+    lens: blood_search.files.Lens = blood_search.files.Lens {},
+    list: ui.VList,
+    /// Which row is selected: an index into `lens.rows`.
+    selected: u64 = 0,
+    view_h: f32 = 0.0,
+    step: Step = .Resting,
+    /// The read that `step` waits for, and the last number given to a read.
+    reading: u32 = 0,
+    last_id: u32 = 0,
+    /// Folders still to read one at a time, first one first.
+    queue: Vec<Gated> = [],
+    /// The one being read now, while `step` is `Asking`.
+    asking: Gated = Gated { path: "", label: "" },
+    /// Other apps' folders that wait behind the button.
+    behind_button: u64 = 0,
+    /// When the reading started, and how long each part took. `first_ns` is
+    /// the time to the first answer, `home_ns` the time for the home folder
+    /// without the folders macOS asks about, `asked_ns` the time for those,
+    /// with the time a person took to answer.
+    started_ns: u64 = 0,
+    first_ns: u64 = 0,
+    home_ns: u64 = 0,
+    asked_ns: u64 = 0,
+    asked_from_ns: u64 = 0,
+    /// When the last answer came in, and whether the reading has been
+    /// silent for a while: macOS may be asking about a folder that is not
+    /// on the list above.
+    heard_ns: u64 = 0,
+    silent: bool = false,
+    /// False when changes on disk are not being followed.
+    watching: bool = true,
+    /// Changes were missed: what is shown may be wrong until a fresh read.
+    stale: bool = false,
+    fresh_reads: u64 = 0,
+    /// False when macOS refused the switch that keeps iCloud files from
+    /// being downloaded. They are still never opened.
+    guarded: bool = true,
+    /// Work for the main loop: asks for the two background tasks, a file to
+    /// open, a thing to show in Finder.
+    to_keeper: Vec<blood_search.files.Ask> = [],
+    to_gate: Vec<blood_search.files.Ask> = [],
+    open: str = "",
+    reveal: str = "",
+    /// How far my clock is from UTC, in seconds, for the dates.
+    zone_s: i64 = 0,
+}
+
+pub fn Files.new(move home: str) -> Files {
+    Files {
+        tree: blood_search.files.Tree.new(home.clone()),
+        next: blood_search.files.Tree.new(home.clone()),
+        list: file_list(0, 0.0),
+        home,
+    }
+}
+
+/// A list of `count` rows of the same height.
+pub fn file_list(count: u64, view_h: f32) -> ui.VList {
+    let heights: Vec<i64> = [ui.engine.units(FILE_ROW_H) for _ in 0..count]
+    let heads: Vec<bool> = [false for _ in 0..count]
+    ui.VList.from(count, 0, heights, heads, view_h, FILE_ROW_H * 4.0)
+}
+
+/// How long the reading of the home folder may be silent before the footer
+/// says so, in nanoseconds.
+const SILENT_NS: u64 = 3000000000
+
+/// The timer's turn: notes whether the reading has gone silent.
+pub fn Files.tick(mut files: Files, now_ns: u64) {
+    files.silent = files.step is .Home && since(now_ns, files.heard_ns) > SILENT_NS
+}
+
+/// True while something is being read: the window then takes answers in
+/// many times a second.
+pub fn Files.busy(files: Files) -> bool { !(files.step is .Resting) }
+
+/// The folders macOS may ask about, in the order they are read, and other
+/// apps' data last. Each is held back from the first read.
+pub fn gated_folders(home: str) -> Vec<Gated> {
+    [
+        Gated { path: "$home/Desktop", label: "Desktop" },
+        Gated { path: "$home/Documents", label: "Documents" },
+        Gated { path: "$home/Downloads", label: "Downloads" },
+        Gated { path: "$home/Library/Mobile Documents", label: "iCloud Drive" },
+        Gated { path: "$home/Library/CloudStorage", label: "cloud storage" },
+        Gated { path: "$home/Library/Containers", label: "other apps' data", careful: true },
+        Gated { path: "$home/Library/Group Containers", label: "other apps' data", careful: true },
+    ]
+}
+
+/// Starts reading the home folder from nothing. The first time the tree
+/// fills on screen. Later the old tree stays on screen until the new one
+/// is whole.
+pub fn Files.start(mut files: Files, now_ns: u64) {
+    files.epoch += 1
+    let fresh = blood_search.files.Tree.new(files.home.clone())
+    if files.epoch == 1 {
+        files.tree = fresh
+        files.renewing = false
+    } else {
+        files.next = fresh
+        files.renewing = true
+    }
+    files.queue = gated_folders(files.home)
+    let hold: Vec<str> = [gated.path.clone() for gated in files.queue]
+    files.step = .Home
+    files.last_id += 1
+    files.reading = files.last_id
+    files.to_keeper.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.reading, path: files.home.clone(), anchor: 0, hold, careful: false })
+    files.started_ns = now_ns
+    files.heard_ns = now_ns
+    files.silent = false
+    files.first_ns = 0
+    files.home_ns = 0
+    files.asked_ns = 0
+    files.behind_button = 0
+    files.stale = false
+}
+
+/// Takes in one answer from the background tasks. True when what is on
+/// screen may have changed.
+pub fn Files.take(mut files: Files, move note: blood_search.files.Note, now_ns: u64) -> bool {
+    let wanted: Vec<u32> = []
+    files.heard_ns = now_ns
+    files.silent = false
+    let took = if files.renewing {
+        files.next.take(move note, files.epoch, mut wanted)
+    } else {
+        files.tree.take(move note, files.epoch, mut wanted)
+    }
+    // A folder that appeared after its parent was read: ask for it.
+    for folder in wanted {
+        files.last_id += 1
+        let path = if files.renewing { files.next.path(folder) } else { files.tree.path(folder) }
+        files.to_keeper.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.last_id, path, anchor: folder, hold: [], careful: false })
+    }
+    match took {
+        .Nothing => false,
+        .Changed => {
+            if files.first_ns == 0 { files.first_ns = std.num.max(since(now_ns, files.started_ns), 1) }
+            !files.renewing
+        }
+        .Done { id } => {
+            if id != files.reading || files.step is .Resting { return false }
+            files.advance(now_ns)
+            true
+        }
+        .Lost => {
+            files.stale = true
+            // While a read runs, the fresh one waits for it to end.
+            if files.step is .Resting { files.read_again(now_ns) }
+            true
+        }
+        .Watching { on } => {
+            files.watching = on
+            true
+        }
+    }
+}
+
+/// Changes were missed. Reads everything again, unless that just happened
+/// twice: on a disk that busy it would never end.
+fn Files.read_again(mut files: Files, now_ns: u64) {
+    if files.fresh_reads >= FRESH_READS { return }
+    files.fresh_reads += 1
+    files.start(now_ns)
+}
+
+/// The read that `step` waited for is finished: start the next folder that
+/// macOS may ask about, or finish.
+fn Files.advance(mut files: Files, now_ns: u64) {
+    if files.step is .Home { files.home_ns = since(now_ns, files.started_ns) }
+    if files.step is .Asking {
+        files.asked_ns += since(now_ns, files.asked_from_ns)
+        // Changes inside it count from now on.
+        files.to_keeper.push(blood_search.files.Ask.Release { path: files.asking.path.clone() })
+    }
+    // The queue is taken whole and the rest put back: `Vec.remove` can fail.
+    let queue = std.mem.take(mut files.queue)
+    let at = 0
+    while at < queue.len() {
+        let gated = Gated { path: queue[at].path.clone(), label: queue[at].label.clone(), careful: queue[at].careful }
+        at += 1
+        // Only a folder that is there and still held back is read.
+        let found = if files.renewing { files.next.find(gated.path) } else { files.tree.find(gated.path) }
+        let .Some(anchor) = found else { continue }
+        let held = if files.renewing { files.next.has(anchor, blood_search.files.HELD) } else { files.tree.has(anchor, blood_search.files.HELD) }
+        if !held { continue }
+        files.last_id += 1
+        files.reading = files.last_id
+        files.to_gate.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.reading, path: gated.path.clone(), anchor, hold: [], careful: gated.careful })
+        files.asking = gated
+        files.asked_from_ns = now_ns
+        files.step = .Asking
+        while at < queue.len() {
+            files.queue.push(Gated { path: queue[at].path.clone(), label: queue[at].label.clone(), careful: queue[at].careful })
+            at += 1
+        }
+        return
+    }
+    files.finish(now_ns)
+}
+
+/// Everything asked for has been read.
+fn Files.finish(mut files: Files, now_ns: u64) {
+    files.step = .Resting
+    files.asking = Gated { path: "", label: "" }
+    if files.renewing {
+        // The fresh tree takes the old one's place. The folder on screen
+        // is found again by its path: its number is not the same.
+        let here = files.tree.path(files.lens.here)
+        files.tree = std.mem.replace(mut files.next, blood_search.files.Tree.new(files.home.clone()))
+        files.renewing = false
+        files.lens.here = files.tree.find(here) ?? 0
+    }
+    files.behind_button = held_folders(files.tree).len()
+    if files.stale {
+        files.read_again(now_ns)
+    } else {
+        files.fresh_reads = 0
+    }
+}
+
+/// The folders still held back: other apps' data that raised more than one
+/// question.
+pub fn held_folders(tree: blood_search.files.Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if tree.waiting == 0 { return out }
+    for i in 0..tree.len() {
+        let flags = tree.entries[i].flags
+        if (flags & blood_search.files.HELD) != 0 && (flags & blood_search.files.DEAD) == 0 { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// The button: read what is still held back, one folder at a time, however
+/// many questions that raises.
+fn Files.read_held(mut files: Files, now_ns: u64) {
+    if files.busy() { return }
+    for folder in held_folders(files.tree) {
+        files.queue.push(Gated { path: files.tree.path(folder), label: "other apps' data" })
+    }
+    files.behind_button = 0
+    if files.queue.is_empty() { return }
+    // `advance` starts the first one. Nothing was being read, so it has
+    // nothing to finish first.
+    files.advance(now_ns)
+}
+
+/// Works the rows out again and keeps the selection on the same thing.
+pub fn Files.show(mut files: Files) {
+    let was = files.chosen()
+    let offset = files.list.offset()
+    files.lens.refresh(files.tree)
+    files.list = file_list(files.lens.rows.len(), files.view_h)
+    files.selected = 0
+    if was is .Some(entry) {
+        for i in 0..files.lens.rows.len() {
+            if files.lens.rows[i] == entry {
+                files.selected = i
+                let _ = files.list.scroll_to(offset)
+                break
+            }
+        }
+    }
+}
+
+/// The rows for a new question: the selection and the list start at the top.
+fn Files.show_from_top(mut files: Files) {
+    files.lens.refresh(files.tree)
+    files.list = file_list(files.lens.rows.len(), files.view_h)
+    files.selected = 0
+}
+
+/// The selected thing: its number in the tree.
+pub fn Files.chosen(files: Files) -> Option<u32> {
+    if files.selected < files.lens.rows.len() { .Some(files.lens.rows[files.selected]) } else { .None }
+}
+
+/// Selects row `row`, kept inside the list, and scrolls it into view.
+fn Files.select(mut files: Files, row: i64) {
+    if files.lens.rows.is_empty() { return }
+    files.selected = std.num.clamp(row, 0, files.lens.rows.len().to_i64() - 1).to_u64()
+    files.reveal_row()
+}
+
+fn Files.reveal_row(mut files: Files) {
+    let top = files.selected.to_i64() * ui.engine.units(FILE_ROW_H)
+    let bottom = top + ui.engine.units(FILE_ROW_H)
+    let offset = files.list.offset()
+    if top < offset {
+        let _ = files.list.scroll_to(top)
+    } else if bottom > offset + files.list.view {
+        let _ = files.list.scroll_to(bottom - files.list.view)
+    }
+}
+
+/// The list's height for a window this tall.
+pub fn Files.fit(mut files: Files, window_h: f32, top: f32) {
+    files.view_h = std.num.max(window_h - FILES_CHROME_H - (top - 12.0), FILE_ROW_H)
+    files.list.view = ui.engine.height_units(files.view_h)
+    files.reveal_row()
+}
+
+/// Changes the Files side for one message. Gives the message back when it
+/// is not one for this side. The box and the chips are handled before this,
+/// in `on`, because every side has them.
+pub fn on_files(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Msg> {
+    match move msg {
+        .Wheel { dy } => { let _ = state.files.list.scroll_by(dy) }
+        .Move { by } => {
+            state.notice = ""
+            state.files.select(state.files.selected.to_i64() + by)
+        }
+        .Pick { row } => {
+            state.notice = ""
+            state.files.select(row.to_i64())
+            cmds.focus(box_id())
+        }
+        .Reload => {
+            state.notice = ""
+            state.files.fresh_reads = 0
+            state.files.start(std.perf.now_ns())
+        }
+        .OpenRow => {
+            state.notice = ""
+            let .Some(entry) = state.files.chosen() else { return .None }
+            if state.files.tree.is_dir(entry) {
+                // Going into a folder found by a search ends the search:
+                // the box is cleared and the folder is listed.
+                state.files.lens.here = entry
+                set_box(mut state, "")
+            } else {
+                state.files.open = state.files.tree.path(entry)
+            }
+        }
+        .Up => {
+            // Leaving a folder puts the selection on it.
+            let was = state.files.lens.here
+            if state.files.lens.up(state.files.tree) {
+                state.files.show_from_top()
+                for i in 0..state.files.lens.rows.len() {
+                    if state.files.lens.rows[i] == was { state.files.select(i.to_i64()) }
+                }
+            }
+        }
+        .Go { entry } => {
+            state.files.lens.enter(state.files.tree, entry)
+            state.files.show_from_top()
+            cmds.focus(box_id())
+        }
+        .SortBy { column } => {
+            state.files.lens.sort_by(state.files.tree, column)
+            state.files.show_from_top()
+            cmds.focus(box_id())
+        }
+        .Reveal => {
+            if state.files.chosen() is .Some(entry) { state.files.reveal = state.files.tree.path(entry) }
+        }
+        .CopyPath => {
+            if state.files.chosen() is .Some(entry) { state.copy = state.files.tree.path(entry) }
+        }
+        .ReadHeld => {
+            state.files.read_held(std.perf.now_ns())
+            cmds.focus(box_id())
+        }
+        other => return .Some(other),
+    }
+    .None
+}

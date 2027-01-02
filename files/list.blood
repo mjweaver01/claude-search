@@ -1,0 +1,260 @@
+namespace blood_search.files
+
+// Lists one folder: the name, kind, sizes and date of everything in it, in
+// one trip to the kernel (`getattrlistbulk`). Nothing here opens a file or
+// reads what is inside one.
+
+/// What a thing in a folder is, and what is known about it. These are bits:
+/// one entry can have several.
+pub const DIR: u16 = 1
+/// A symbolic link. It is counted as the small file it is and never followed.
+pub const LINK: u16 = 2
+/// A file with more than one name (a hard link).
+pub const HARD: u16 = 4
+/// A hard link whose space is counted under another of its names.
+pub const SHARED: u16 = 8
+/// A folder kept in iCloud and not on this Mac. Listing one would download
+/// its list of contents, so it is never opened.
+pub const CLOUD: u16 = 16
+/// A folder that could not be read: macOS or its permissions refused.
+pub const UNREAD: u16 = 32
+/// A folder on another disk. The scan stays on the disk it started on.
+pub const AWAY: u16 = 64
+/// A folder that is going to be read and has not been yet.
+pub const PENDING: u16 = 128
+/// A folder that waits for the window to ask for it: reading it can make
+/// macOS ask for permission.
+pub const HELD: u16 = 256
+/// Removed from the disk since it was listed.
+pub const DEAD: u16 = 512
+
+/// `SF_DATALESS` from the Mac's `sys/stat.h`: the file or folder is a
+/// placeholder whose contents are in iCloud.
+pub const SF_DATALESS: u32 = 0x40000000
+
+/// `DIR_MNTSTATUS_MNTPOINT` from `sys/attr.h`: another disk is mounted here.
+const MOUNT_POINT: u32 = 1
+
+/// How many bytes of records one call to the kernel may return.
+const CHUNK: u64 = 65536
+
+/// One thing found in a folder. `name_at` and `name_len` point into the
+/// listing's `names`.
+@derive(Copy)
+pub struct Found {
+    name_at: u32,
+    name_len: u16,
+    flags: u16,
+    /// Space on disk, in bytes.
+    disk: u64,
+    /// The file's own length, in bytes.
+    len: u64,
+    /// When it last changed, in seconds since 1970.
+    mtime: u32,
+    /// The file's number on its disk. Two names with the same number are
+    /// the same file.
+    ino: u64,
+    /// For a folder the scanner goes on to read: the number it gave it.
+    ticket: u32 = 0,
+}
+
+/// How reading a folder went.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Read,
+    /// macOS or the folder's permissions said no.
+    Refused,
+    /// It was gone, or was no longer a folder.
+    Gone,
+    /// It is kept in iCloud, so it was not opened.
+    Cloud,
+    /// It is on another disk.
+    Away,
+    /// Not read on purpose: it waits behind a button.
+    Held,
+}
+
+/// Everything found in one folder.
+pub struct Listing {
+    /// The number the scanner gave this folder.
+    ticket: u32 = 0,
+    outcome: Outcome = .Read,
+    names: std.bytes.Bytes,
+    found: Vec<Found> = [],
+    /// How long the folder took to open and list, in nanoseconds. A long
+    /// wait is a sign that macOS was asking for permission.
+    took_ns: u64 = 0,
+}
+
+pub fn Listing.empty(ticket: u32, outcome: Outcome) -> Listing {
+    Listing { ticket, outcome, names: std.bytes.Bytes.new() }
+}
+
+/// The name of entry `i`, as bytes.
+pub fn Listing.name(listing: Listing, i: u64) -> [u8] from { listing } {
+    let found = listing.found[i]
+    listing.names.view_range(found.name_at.to_u64(), found.name_at.to_u64() + found.name_len.to_u64())
+}
+
+/// `setiopolicy_np` from the Mac's `sys/resource.h`. It is the only C
+/// function this package declares itself.
+pub shareable extern service Policy {
+    @target(os: "macos")
+    fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32 fails { std.os.Errno } = "setiopolicy_np";
+}
+
+/// The two kernel calls the scanner uses that Blood's `std` does not have:
+/// the folder listing from Blood's `walk` package, and `Policy` above. A
+/// `main` provides this one name.
+pub layer Kernel = { walk.DarwinBulkSys, Policy }
+
+/// `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`, `IOPOL_SCOPE_PROCESS` and
+/// `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`, from `sys/resource.h`.
+const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3
+const IOPOL_SCOPE_PROCESS: i32 = 0
+const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: i32 = 1
+
+/// Tells macOS that nothing this program does may download a file or a
+/// folder's list of contents from iCloud. A call that would have downloaded
+/// fails instead. The scanner already never opens an iCloud folder; this is
+/// a second guard under it. False when macOS refused the setting.
+pub fn never_download() -> bool needs { Policy } {
+    try {
+        let _ = Policy.setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// What kind of failure an error number from `open` is.
+fn outcome_of(code: i32) -> Outcome {
+    if code == std.os.EPERM || code == std.os.EACCES { .Refused } else { .Gone }
+}
+
+/// Seconds since 1970 that fit in 32 bits: dates before 1970 become 0.
+fn seconds_of(sec: i64) -> u32 {
+    std.num.clamp(sec, 0, 0xffffffff).to_u32()
+}
+
+/// Lists the folder at `path`. `disk_id` is the disk the scan started on:
+/// a folder on any other disk is not listed. `buf` is room for the
+/// kernel's records, reused from folder to folder.
+pub fn list_folder(path: str, ticket: u32, disk_id: u64, mut buf: std.bytes.Bytes) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
+    let started = std.perf.now_ns()
+    let listing = Listing.empty(ticket, .Read)
+    // O_NOFOLLOW: if the folder was swapped for a symlink since its parent
+    // was listed, this fails and nothing is followed.
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(std.bytes.of_str(path)) catch {
+        std.os.Errno { code } => {
+            listing.outcome = outcome_of(code)
+            listing.took_ns = std.perf.now_ns() - started
+            return listing
+        }
+    }
+    listing.outcome = read_open_folder(dir, disk_id, mut buf, mut listing)
+    std.os.DirFd.close_quiet(move dir)
+    listing.took_ns = std.perf.now_ns() - started
+    listing
+}
+
+/// The disk a folder is on, or 0 when it cannot be asked.
+pub fn disk_of(path: str) -> u64 needs { std.os.Libc } {
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(std.bytes.of_str(path)) catch { std.os.Errno { .. } => return 0 }
+    let id = try { std.sys.stat_dev(dir.borrow().fstat()?) } catch { std.os.Errno { .. } => 0 }
+    std.os.DirFd.close_quiet(move dir)
+    id
+}
+
+/// True when the folder at `path` is kept in iCloud. Asking does not open it.
+pub fn is_cloud(path: str) -> bool needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let cloud = try {
+        (std.sys.stat_flags(cwd.fstatat_bytes(std.bytes.of_str(path), std.os.AT_SYMLINK_NOFOLLOW)?) & SF_DATALESS) != 0
+    } catch { std.os.Errno { .. } => false }
+    let _ = std.os.DirFd.into_raw(move cwd)
+    cloud
+}
+
+/// What kind of thing a listing found. Sockets and the like count as files.
+@derive(Copy, Eq, Show)
+pub enum What { File, Folder, Link }
+
+/// The flags that say what a thing is, from what the kernel said about it.
+/// A folder whose file flags have SF_DATALESS is kept in iCloud: it gets
+/// CLOUD, and the scanner never opens a folder with CLOUD.
+pub fn nature(what: What, links: u64, file_flags: u32, mount: u32) -> u16 {
+    if what is .Folder {
+        if (file_flags & SF_DATALESS) != 0 { return DIR | CLOUD }
+        if (mount & MOUNT_POINT) != 0 { return DIR | AWAY }
+        return DIR
+    }
+    let flags: u16 = if what is .Link { LINK } else { 0 }
+    if links > 1 { flags | HARD } else { flags }
+}
+
+fn read_open_folder(dir: std.os.DirFd, disk_id: u64, mut buf: std.bytes.Bytes, mut listing: Listing) -> Outcome needs { std.os.Libc, walk.DarwinBulkSys } {
+    let own = try { dir.borrow().fstat()? } catch { std.os.Errno { code } => return outcome_of(code) }
+    if disk_id != 0 && std.sys.stat_dev(own) != disk_id { return .Away }
+    // The folder itself may have become an iCloud placeholder since its
+    // parent was listed.
+    if (std.sys.stat_flags(own) & SF_DATALESS) != 0 { return .Cloud }
+    let st = std.sys.zero_stat()
+    loop {
+        let count = walk.bulk_read_dir_chunk(dir, .Metadata, mut buf, CHUNK) catch {
+            std.os.Errno { code } => return if listing.found.is_empty() { outcome_of(code) } else { .Read }
+        }
+        if count <= 0 { break }
+        let raw = buf.view_of()
+        let at: u64 = 0
+        for _ in 0..count.to_u64() {
+            match walk.bulk_decode_rec(raw, at, disk_id) {
+                .Truncated => break,
+                .DotSkip { rec_end } => at = rec_end,
+                .Malformed { rec_end } => at = rec_end,
+                .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, has_objtype, objtype, ret_file, ino, nlink, mtime_sec, st_fl, mnt_status, dsize, asize, .. } => {
+                    at = rec_end
+                    let found = Found {
+                        name_at: listing.names.len().to_u32(),
+                        name_len: raw_len.to_u16(),
+                        flags: 0,
+                        disk: dsize,
+                        len: asize,
+                        mtime: seconds_of(mtime_sec),
+                        ino,
+                    }
+                    let kind = walk.darwin_objtype_kind(objtype)
+                    let is_file = kind is .File || kind is .Symlink
+                    let whole = entry_err == 0 && has_objtype && objtype != 0 && (ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME) != 0 && (!is_file || (ret_file & walk.DARWIN_FILE_ATTRS_REQUIRED) == walk.DARWIN_FILE_ATTRS_REQUIRED)
+                    let links = nlink.to_u64()
+                    let file_flags = st_fl
+                    if !whole {
+                        // The kernel left something out of this record: ask
+                        // about this one name. It is lstat, so a symlink is
+                        // described and not followed.
+                        let asked = try {
+                            dir.fstatat_in(buf, noff, raw_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+                            true
+                        } catch { std.os.Errno { .. } => false }
+                        if asked {
+                            let meta = std.sys.stat_meta(st)
+                            kind = meta.kind
+                            found.len = if kind is .Dir { 0 } else { meta.len }
+                            found.disk = std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512
+                            found.mtime = seconds_of(std.sys.stat_mtime(st).sec)
+                            found.ino = std.sys.stat_ino(st)
+                            links = std.sys.stat_nlink(st)
+                            file_flags = std.sys.stat_flags(st)
+                        } else {
+                            found.flags |= UNREAD
+                        }
+                    }
+                    let what: What = if kind is .Dir { .Folder } else if kind is .Symlink { .Link } else { .File }
+                    found.flags |= nature(what, links, file_flags, mnt_status)
+                    if kind is .Dir { found.len = 0 }
+                    listing.names.push_bytes(raw[noff..noff + raw_len])
+                    listing.found.push(found)
+                }
+            }
+        }
+    }
+    .Read
+}

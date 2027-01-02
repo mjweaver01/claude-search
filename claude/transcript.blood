@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // Everything that knows what a Claude Code transcript line looks like lives in
 // this file. The rest of the program only sees `Message`, `Piece` and `Prompt`.

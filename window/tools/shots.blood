@@ -1,8 +1,8 @@
-namespace claude_search.window.shots
+namespace blood_search.window.shots
 
 // Pictures of the window without a screen: the real renderer and fonts draw
-// into memory, over made-up sessions only.
-//   blood run claude_search.window.shots.main -- OUT_FOLDER
+// into memory, over made-up sessions and a made-up home folder only.
+//   blood run blood_search.window.shots.main -- OUT_FOLDER
 // writes one PNG per step there. Add `--real --copy` to open the window on
 // the screen and put the made-up resume command on the real clipboard, the
 // way the window does on Return.
@@ -19,14 +19,14 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         // `--real` opens the window on the screen for a moment. Only a real
         // window can reach the clipboard, so `--copy` needs it.
         let runner = if flags.contains("--real") {
-            ui.app.Runner.open<claude_search.window.Win, claude_search.window.Msg>()
+            ui.app.Runner.open<blood_search.window.Win, blood_search.window.Msg>()
         } else {
-            ui.app.Runner.open_headless<claude_search.window.Win, claude_search.window.Msg>()
+            ui.app.Runner.open_headless<blood_search.window.Win, blood_search.window.Msg>()
         }
         defer runner.close()
         runner.set_quit_policy(.Explicit)
         runner.set_idle_wait_ms(0)
-        let state = claude_search.window.State.new("/made-up")
+        let state = blood_search.window.State.new("/made-up")
         if flags.contains("--small") {
             state.open_w = 760.0
             state.open_h = 420.0
@@ -36,6 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             state.open_h = 1000.0
         }
         state.dark = !flags.contains("--light")
+        state.side = .Claude
         turn(mut runner, mut state)
         send(mut runner, mut state, .Started)
         state.reload = false
@@ -45,7 +46,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         // so. `--titlebar` leaves that room, to see the layout under it.
         if flags.contains("--titlebar") { send(mut runner, mut state, .Titlebar { top: 28.0 }) }
         if flags.contains("--real") {
-            claude_search.window.clear_titlebar(mut runner, mut state)
+            blood_search.window.clear_titlebar(mut runner, mut state)
             std.sys.Stdio.eprintln("the real window's title bar is ${state.titlebar} pt tall")
         }
         // Dec 31, 2026, the last day of the made-up sessions.
@@ -66,7 +67,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         shot(mut runner, mut state, out, "4-scrolled-by-down")
         send(mut runner, mut state, .Copy)
         if flags.contains("--copy") {
-            claude_search.window.copy_out(mut runner, mut state)
+            blood_search.window.copy_out(mut runner, mut state)
         } else {
             state.copy = ""
             send(mut runner, mut state, .Copied { ok: true })
@@ -88,23 +89,74 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         send(mut runner, mut state, .Typed { text: "fox" })
         send(mut runner, mut state, .Wheel { dy: 700.0 })
         shot(mut runner, mut state, out, "8-wheel")
+        // The Files side, over a made-up home folder.
+        send(mut runner, mut state, .Typed { text: "" })
+        state.files = blood_search.window.Files.made_up(60000)
+        send(mut runner, mut state, .Side { side: .Files })
+        send(mut runner, mut state, .Resized { height: state.open_h })
+        send(mut runner, mut state, .Grew)
+        shot(mut runner, mut state, out, "f1-home")
+        send(mut runner, mut state, .Move { by: 1 })
+        send(mut runner, mut state, .OpenRow)
+        send(mut runner, mut state, .Move { by: 2 })
+        shot(mut runner, mut state, out, "f2-in-a-folder")
+        send(mut runner, mut state, .Go { entry: 0 })
+        send(mut runner, mut state, .Typed { text: "holiday mov >1gb" })
+        send(mut runner, mut state, .Move { by: 2 })
+        shot(mut runner, mut state, out, "f3-search")
+        send(mut runner, mut state, .Typed { text: "" })
+        send(mut runner, mut state, .OnlyKind { kind: .Folders })
+        send(mut runner, mut state, .SortBy { column: .Items })
+        shot(mut runner, mut state, out, "f4-folders-by-items")
+        send(mut runner, mut state, .OnlyKind { kind: .All })
+        send(mut runner, mut state, .SortBy { column: .Size })
+        state.files.step = .Asking
+        state.files.asking = blood_search.window.Gated { path: "/Users/me/Documents", label: "Documents" }
+        send(mut runner, mut state, .Tick)
+        shot(mut runner, mut state, out, "f5-waiting")
+        // The list of both: files and sessions from one box.
+        state.files.step = .Resting
+        send(mut runner, mut state, .Side { side: .All })
+        shot(mut runner, mut state, out, "b1-both-empty")
+        send(mut runner, mut state, .Typed { text: "json" })
+        send(mut runner, mut state, .Move { by: 1 })
+        shot(mut runner, mut state, out, "b2-both")
+        send(mut runner, mut state, .SortBy { column: .Size })
+        shot(mut runner, mut state, out, "b3-both-by-size")
+        send(mut runner, mut state, .Typed { text: "json type:claude" })
+        shot(mut runner, mut state, out, "b4-both-claude-only")
+        // Lines inside files. No file is read for a picture: the lines
+        // the reader would send are made up here.
+        send(mut runner, mut state, .Typed { text: "zephyr-invoice deploy text:on" })
+        let _ = state.texts.step(state.files, state.texts.due_ns)
+        let walk = blood_search.files.TextWalk.under(state.files.tree, 0)
+        let picked: Vec<u32> = []
+        state.files.tree.texts(mut walk, 100000, 7, 0, mut picked)
+        for i in 0..picked.len() {
+            let line = blood_search.files.TextLine { line_no: (12 + i * 31).to_u32(), lines: (1 + i % 3).to_u32(), before: "made-up line $i: the ", word: "deploy", after: " of the zephyr-invoice service waits for the tests" }
+            let _ = state.texts.take(blood_search.files.TextNote.Line { id: state.texts.id, entry: picked[i], line })
+        }
+        let _ = state.texts.take(blood_search.files.TextNote.Done { id: state.texts.id, read: 412 })
+        state.texts.walk = blood_search.files.TextWalk {}
+        send(mut runner, mut state, .TextGrew)
+        shot(mut runner, mut state, out, "b5-inside-files")
         0
     }
 }
 
-fn turn(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State) needs { ui.WindowHost } {
+fn turn(mut runner: ui.app.Runner<blood_search.window.Win, blood_search.window.Msg>, mut state: blood_search.window.State) needs { ui.WindowHost } {
     for _ in 0..3 {
-        let _ = runner.next(mut state, claude_search.window.shell, claude_search.window.draw, claude_search.window.on)
+        let _ = runner.next(mut state, blood_search.window.shell, blood_search.window.draw, blood_search.window.on)
     }
 }
 
-fn send(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State, move msg: claude_search.window.Msg) needs { ui.WindowHost } {
-    let _ = runner.send(mut state, .Main, move msg, claude_search.window.on)
+fn send(mut runner: ui.app.Runner<blood_search.window.Win, blood_search.window.Msg>, mut state: blood_search.window.State, move msg: blood_search.window.Msg) needs { ui.WindowHost } {
+    let _ = runner.send(mut state, .Main, move msg, blood_search.window.on)
     turn(mut runner, mut state)
 }
 
 /// Draws, then asks the renderer to save the frame as a PNG.
-fn shot(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State, out: str, name: str)
+fn shot(mut runner: ui.app.Runner<blood_search.window.Win, blood_search.window.Msg>, mut state: blood_search.window.State, out: str, name: str)
     needs { ui.WindowHost, std.sys.Stdio }
 {
     turn(mut runner, mut state)
@@ -116,8 +168,8 @@ fn shot(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window
 
 /// `count` made-up messages in one made-up session, spread unevenly over
 /// eleven weeks and six made-up repos so the chart has something to show.
-pub fn made_up(count: u64) -> claude_search.window.Corpus needs { std.sys.Clock } {
-    let part = claude_search.window.Part { sessions: ["0000-made-up"] }
+pub fn made_up(count: u64) -> blood_search.window.Corpus needs { std.sys.Clock } {
+    let part = blood_search.window.Part { sessions: ["0000-made-up"] }
     let lines = ""
     for i in 0..count {
         let minute = i % 60
@@ -130,10 +182,10 @@ pub fn made_up(count: u64) -> claude_search.window.Corpus needs { std.sys.Clock 
             lines.push("{\"type\":\"assistant\",\"uuid\":\"a-$i\",\"timestamp\":\"$stamp\",\"cwd\":\"/Users/me/Websites/${REPOS[(i * i + i / 7) % REPOS.len()]}\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Made-up reply $i about the $word.\\n\\nThe Parser reads one line at a time. It stopped because the line had no closing brace, so I changed it to skip that line and count it.\\n\\n1. Read the line\\n2. Check it is whole\\n3. Parse it\\n\\nA long line follows to show wrapping: the quick brown fox jumps over the lazy dog, again and again, until the pane has to wrap the text onto the next line without cutting a word in two.\"}]}}\n")
         }
     }
-    claude_search.window.keep_lines(lines, 0, mut part)
-    let history = claude_search.window.Part { source: .History }
-    claude_search.window.keep_history("{\"display\":\"made-up old prompt about a parser\",\"timestamp\":1798500000000,\"project\":\"/Users/me/Websites/old\",\"sessionId\":\"gone\"}\n", Set.new(), mut history)
-    let corpus = claude_search.window.merge([part, history], true)
+    blood_search.window.keep_lines(lines, 0, mut part)
+    let history = blood_search.window.Part { source: .History }
+    blood_search.window.keep_history("{\"display\":\"made-up old prompt about a parser\",\"timestamp\":1798500000000,\"project\":\"/Users/me/Websites/old\",\"sessionId\":\"gone\"}\n", Set.new(), mut history)
+    let corpus = blood_search.window.merge([part, history], true)
     corpus.files = 1
     corpus
 }

@@ -1,0 +1,534 @@
+namespace blood_search.window
+
+// The Files side without a window and without a disk: the answers the
+// background tasks would send are made up here and handed to `Files.take`,
+// the way the main loop does. Every name and size is made up.
+
+/// One made-up thing in a folder. A name ending in "/" is a folder. `ticket`
+/// is the number its own listing will carry, or 0 for a folder nobody has
+/// planned to read. `held` marks a folder held back from the read.
+struct Thing { name: str, size: u64 = 0, ticket: u32 = 0, held: bool = false, changed: u32 = 0 }
+
+/// The listing of one folder, as the scanner would send it.
+fn listing_of(ticket: u32, things: [Thing]) -> blood_search.files.Listing {
+    let listing = blood_search.files.Listing.empty(ticket, .Read)
+    for thing in things {
+        let is_dir = thing.name.ends_with("/")
+        let name = if is_dir { thing.name[0..thing.name.len() - 1].clone() } else { thing.name.clone() }
+        let flags: u16 = if !is_dir { 0 } else if thing.held { blood_search.files.DIR | blood_search.files.HELD } else { blood_search.files.DIR }
+        listing.found.push(blood_search.files.Found {
+            name_at: listing.names.len().to_u32(),
+            name_len: name.len().to_u16(),
+            flags,
+            disk: thing.size,
+            len: thing.size,
+            mtime: thing.changed,
+            ino: 0,
+            ticket: thing.ticket,
+        })
+        listing.names.push_str(name)
+    }
+    listing
+}
+
+/// Hands the Files side one folder's listing. `anchor` is the folder's
+/// entry when this is the first listing of a read, else NONE.
+fn Fake.found(mut fake: Fake, anchor: u32, ticket: u32, things: [Thing]) {
+    let epoch = fake.state.files.epoch
+    let _ = fake.state.files.take(blood_search.files.Note.Found { epoch, anchor, listing: listing_of(ticket, things) }, 1000)
+}
+
+/// Tells the Files side that the read it waits for is finished.
+fn Fake.done(mut fake: Fake, now_ns: u64) {
+    let epoch = fake.state.files.epoch
+    let id = fake.state.files.reading
+    let _ = fake.state.files.take(blood_search.files.Note.Done { epoch, id }, now_ns)
+}
+
+/// A window on the Files side over a made-up home folder:
+///
+///   /home/me
+///     big.mov          5 GB
+///     notes.txt        2 KB
+///     Projects/
+///       demo/
+///         build.log    300 MB
+///         main.blood   4 KB
+///       old-demo.zip   120 MB
+///     Pictures/
+///       cat.png        2 MB
+///     Documents/       held back: macOS asks
+///     Library/
+///       Containers/    held back: other apps' data
+fn Fake.files() -> Fake {
+    let fake = Fake { state: State.at("/made-up", "/home/me"), scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
+    fake.frame()
+    fake.send(.Started)
+    fake.state.reload = false
+    // The made-up answers carry made-up times, counted from 0.
+    fake.state.files.started_ns = 0
+    fake.send(.Resized { height: 680.0 })
+    fake.found(0, 1, [
+        Thing { name: "big.mov", size: 5000000000, changed: 1798500000 },
+        Thing { name: "notes.txt", size: 2000 },
+        Thing { name: "Projects/", ticket: 2 },
+        Thing { name: "Pictures/", ticket: 3 },
+        Thing { name: "Documents/", held: true },
+        Thing { name: "Library/", ticket: 4 },
+    ])
+    fake.found(blood_search.files.NONE, 2, [Thing { name: "demo/", ticket: 5 }, Thing { name: "old-demo.zip", size: 120000000 }])
+    fake.found(blood_search.files.NONE, 3, [Thing { name: "cat.png", size: 2000000 }])
+    fake.found(blood_search.files.NONE, 4, [Thing { name: "Containers/", held: true }])
+    fake.found(blood_search.files.NONE, 5, [Thing { name: "build.log", size: 300000000 }, Thing { name: "main.blood", size: 4000 }])
+    fake.send(.Grew)
+    fake.frame()
+    fake
+}
+
+/// The same, with every read finished and nothing refused: Documents holds
+/// one file and no other app has data.
+fn Fake.files_read() -> Fake {
+    let fake = Fake.files()
+    fake.done(2000000000)
+    fake.found(fake.entry("Documents"), 0x80000001, [Thing { name: "letter.pdf", size: 90000 }])
+    fake.done(3000000000)
+    fake.found(fake.entry("Library/Containers"), 0x80000002, [])
+    fake.done(4000000000)
+    fake.send(.Grew)
+    fake.frame()
+    fake
+}
+
+/// The entry of the made-up thing at `path` under the home folder.
+fn Fake.entry(fake: Fake, path: str) -> u32 {
+    fake.state.files.tree.find("/home/me/$path") ?? blood_search.files.NONE
+}
+
+/// The names of the rows, as the window shows them.
+fn Fake.names(fake: Fake) -> Vec<str> {
+    [shown_name(fake.state.files.tree, entry) for entry in fake.state.files.lens.rows]
+}
+
+test "the window opens on Files and asks for the home folder, holding back what macOS asks about" {
+    let fake = Fake { state: State.at("/made-up", "/home/me"), scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
+    fake.frame()
+    fake.send(.Started)
+    assert fake.state.side is .Files
+    assert fake.state.files.busy()
+    assert fake.state.files.to_keeper.len() == 1
+    let .Read { path, hold, anchor, .. } = fake.state.files.to_keeper[0] else {
+        assert false
+        return
+    }
+    assert path == "/home/me"
+    assert anchor == 0
+    assert hold.contains("/home/me/Documents")
+    assert hold.contains("/home/me/Desktop")
+    assert hold.contains("/home/me/Downloads")
+    assert hold.contains("/home/me/Library/Mobile Documents")
+    assert hold.contains("/home/me/Library/Containers")
+    assert hold.contains("/home/me/Library/Group Containers")
+    assert fake.scene.focused() == box_id()
+}
+
+test "an empty box lists the current folder, biggest first, files and folders mixed" {
+    let fake = Fake.files()
+    assert fake.names() == ["big.mov", "Projects/", "Pictures/", "notes.txt", "Documents/", "Library/"]
+    // A folder's size is everything inside it, however deep.
+    let projects = fake.entry("Projects")
+    assert size_cell(fake.state.files.tree, projects) == "420.0 MB"
+    assert fake.state.files.tree.entries[projects.to_u64()].items == 4
+    // While the home folder is being read the footer counts up.
+    assert files_footer(fake.state.files).starts_with("Reading… 12 items · at least 5.42 GB so far")
+    assert tag_of(fake.state.files.tree, fake.entry("Documents")) == "waits for your OK"
+}
+
+test "Return goes into a folder, Cmd+Up comes back out with the folder selected" {
+    let fake = Fake.files()
+    fake.send(.Move { by: 1 })
+    fake.send(.OpenRow)
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    assert fake.state.files.selected == 0
+    fake.send(.OpenRow)
+    assert fake.names() == ["build.log", "main.blood"]
+    fake.send(.Up)
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    fake.send(.Up)
+    assert fake.state.files.selected == 1
+    // At the top Cmd+Up does nothing.
+    fake.send(.Up)
+    assert fake.names().len() == 6
+    fake.frame()
+}
+
+test "a click on the path line goes to that folder" {
+    let fake = Fake.files()
+    fake.send(.Go { entry: fake.entry("Projects/demo") })
+    assert fake.names() == ["build.log", "main.blood"]
+    let trail = fake.state.files.lens.trail(fake.state.files.tree)
+    assert trail.len() == 3
+    fake.send(.Go { entry: trail[1] })
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    fake.send(.Go { entry: 0 })
+    assert fake.names().len() == 6
+    assert fake.scene.focused() == box_id()
+}
+
+test "words find every name below the current folder, with where it is" {
+    let fake = Fake.files()
+    fake.send(.Typed { text: "demo" })
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    assert fake.state.files.lens.where_is(fake.state.files.tree, fake.state.files.lens.rows[0]) == "Projects"
+    fake.send(.Typed { text: "MAIN blood" })
+    assert fake.names() == ["main.blood"]
+    assert fake.state.files.lens.where_is(fake.state.files.tree, fake.state.files.lens.rows[0]) == "Projects/demo"
+    fake.send(.Typed { text: "nothing-like-this" })
+    assert fake.names().is_empty()
+    assert empty_text(fake.state.files) == "Nothing matches."
+    fake.frame()
+    // Escape clears the box first.
+    fake.send(.Escape)
+    assert fake.state.files.lens.query == ""
+    assert fake.names().len() == 6
+}
+
+test "a size typed in the box and the size buttons are the same filter" {
+    let fake = Fake.files()
+    fake.send(.Typed { text: ">100mb" })
+    assert fake.names() == ["big.mov", "Projects/", "demo/", "build.log", "old-demo.zip"]
+    fake.send(.OnlySize { word: ">1gb" })
+    assert fake.state.box == ">1gb "
+    assert fake.names() == ["big.mov"]
+    fake.send(.Typed { text: ">1gb <10mb" })
+    assert fake.names().is_empty()
+    fake.send(.Typed { text: "demo >100mb" })
+    fake.send(.OnlySize { word: ">1gb" })
+    assert fake.state.files.lens.query == ">1gb demo"
+    fake.send(.OnlySize { word: "" })
+    assert fake.state.files.lens.query == "demo"
+    fake.send(.Typed { text: ">lots" })
+    assert files_notice(fake.state) == "a size looks like >1gb or <10mb"
+}
+
+test "the kind buttons keep files or folders" {
+    let fake = Fake.files()
+    fake.send(.OnlyKind { kind: .Folders })
+    assert fake.names() == ["Projects/", "Pictures/", "Documents/", "Library/"]
+    fake.send(.OnlyKind { kind: .Files })
+    assert fake.names() == ["big.mov", "notes.txt"]
+    // The button writes the kind in the box, where it can be typed too.
+    assert fake.state.box == "type:files "
+    fake.send(.Typed { text: "type:files o" })
+    assert fake.names() == ["big.mov", "build.log", "old-demo.zip", "main.blood", "notes.txt"]
+    fake.send(.OnlyKind { kind: .All })
+    assert fake.state.box == "o"
+    fake.send(.Typed { text: "" })
+    assert fake.names().len() == 6
+}
+
+test "a click on a heading sorts by it, a second click turns the order round" {
+    let fake = Fake.files()
+    fake.send(.SortBy { column: .Name })
+    assert fake.names() == ["big.mov", "Documents/", "Library/", "notes.txt", "Pictures/", "Projects/"]
+    fake.send(.SortBy { column: .Name })
+    assert fake.names()[0] == "Projects/"
+    fake.send(.SortBy { column: .Items })
+    assert fake.names()[0] == "Projects/"
+    fake.send(.SortBy { column: .Size })
+    assert fake.names()[0] == "big.mov"
+    fake.send(.SortBy { column: .Size })
+    assert fake.names()[5] == "big.mov"
+    assert heading_text("Size", .Some(true)) == "Size ▴"
+    assert heading_text("Size", .Some(false)) == "Size ▾"
+    assert heading_text("Name", .None) == "Name"
+}
+
+test "Return on a file, Cmd+Return and Cmd+C leave work for the main loop and touch nothing" {
+    let fake = Fake.files()
+    fake.send(.OpenRow)
+    assert fake.state.files.open == "/home/me/big.mov"
+    assert fake.state.files.reveal == ""
+    fake.state.files.open = ""
+    fake.send(.Move { by: 1 })
+    fake.send(.Reveal)
+    assert fake.state.files.reveal == "/home/me/Projects"
+    fake.send(.CopyPath)
+    assert fake.state.copy == "/home/me/Projects"
+    fake.state.copy = ""
+    fake.send(.Copied { ok: true })
+    assert files_notice(fake.state) == "Copied"
+    fake.send(.Opened { problem: "macOS has no app to open it with" })
+    assert files_notice(fake.state) == "macOS has no app to open it with"
+}
+
+test "the folders macOS asks about are read one at a time, after everything else" {
+    let fake = Fake.files()
+    assert fake.state.files.to_gate.is_empty()
+    assert fake.state.files.step == Step.Home
+    fake.state.files.to_keeper.clear()
+    fake.done(2000000000)
+    // Desktop and Downloads are not in this home folder: Documents is first.
+    assert fake.state.files.step == Step.Asking
+    assert files_notice(fake.state) == "Waiting for your OK: Documents"
+    assert fake.state.files.to_gate.len() == 1
+    let .Read { path, careful, .. } = fake.state.files.to_gate[0] else {
+        assert false
+        return
+    }
+    assert path == "/home/me/Documents"
+    assert !careful
+    // The person says no: the folder shows "not read".
+    let epoch = fake.state.files.epoch
+    let anchor = fake.entry("Documents")
+    let _ = fake.state.files.take(blood_search.files.Note.Found { epoch, anchor, listing: blood_search.files.Listing.empty(0x80000001, .Refused) }, 1)
+    fake.done(9000000000)
+    assert tag_of(fake.state.files.tree, anchor) == "not read"
+    // Its changes are followed from now on, and other apps' data is next,
+    // read with care.
+    assert fake.state.files.to_keeper.len() == 1
+    assert fake.state.files.to_keeper[0] is .Release { .. }
+    assert files_notice(fake.state) == "Waiting for your OK: other apps' data"
+    let .Read { path: second, careful: with_care, .. } = fake.state.files.to_gate[1] else {
+        assert false
+        return
+    }
+    assert second == "/home/me/Library/Containers"
+    assert with_care
+    fake.found(fake.entry("Library/Containers"), 0x80000002, [])
+    fake.done(9500000000)
+    assert !fake.state.files.busy()
+    fake.send(.Grew)
+    fake.frame()
+    // One folder was refused: the total says so, and one line says why.
+    let footer = files_footer(fake.state.files)
+    assert footer.contains("at least 5.42 GB")
+    assert footer.contains("read in 2.0 s + 7.5 s for the folders macOS asks about")
+    assert footer.contains("1 folder not read")
+    assert files_hint(fake.state.files).contains("Full Disk Access")
+    assert files_notice(fake.state) == ""
+}
+
+test "a total with nothing missing does not say at least" {
+    let fake = Fake.files_read()
+    let footer = files_footer(fake.state.files)
+    assert footer.starts_with("13 items · 5.42 GB · read in 2.0 s + 2.0 s for the folders macOS asks about")
+    assert !footer.contains("not read")
+    assert !files_hint(fake.state.files).contains("Full Disk Access")
+    assert size_cell(fake.state.files.tree, fake.entry("Documents")) == "90 KB"
+}
+
+test "other apps' folders that raised too many questions wait behind a button" {
+    let fake = Fake.files()
+    fake.done(2000000000)
+    fake.found(fake.entry("Documents"), 0x80000001, [])
+    fake.done(3000000000)
+    // The careful read stopped after two questions: two folders are held.
+    fake.found(fake.entry("Library/Containers"), 0x80000002, [
+        Thing { name: "com.example.one/", ticket: 0x80000003 },
+        Thing { name: "com.example.two/", held: true },
+        Thing { name: "com.example.three/", held: true },
+    ])
+    fake.found(blood_search.files.NONE, 0x80000003, [Thing { name: "data", size: 700 }])
+    fake.done(4000000000)
+    assert !fake.state.files.busy()
+    assert fake.state.files.behind_button == 2
+    fake.send(.Grew)
+    fake.frame()
+    assert files_footer(fake.state.files).contains("at least")
+    // The button reads them one at a time, without the limit.
+    let before = fake.state.files.to_gate.len()
+    fake.send(.ReadHeld)
+    assert fake.state.files.busy()
+    assert fake.state.files.behind_button == 0
+    assert fake.state.files.to_gate.len() == before + 1
+    assert fake.state.files.queue.len() == 1
+    let .Read { careful, .. } = fake.state.files.to_gate[before] else {
+        assert false
+        return
+    }
+    assert !careful
+}
+
+test "when changes were missed everything is read again behind what is shown" {
+    let fake = Fake.files_read()
+    fake.send(.Go { entry: fake.entry("Projects") })
+    fake.state.files.to_keeper.clear()
+    let _ = fake.state.files.take(blood_search.files.Note.Lost, 5000000000)
+    assert fake.state.files.renewing
+    assert fake.state.files.epoch == 2
+    assert fake.state.files.to_keeper.len() == 1
+    // The old rows stay while the new tree fills.
+    fake.found(0, 50, [Thing { name: "Projects/", ticket: 51 }, Thing { name: "new.iso", size: 8000000000 }])
+    fake.send(.Grew)
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    assert files_footer(fake.state.files).contains("reading again…")
+    fake.found(blood_search.files.NONE, 51, [Thing { name: "kept.txt", size: 10 }])
+    fake.done(6000000000)
+    assert !fake.state.files.renewing
+    assert !fake.state.files.busy()
+    fake.send(.Grew)
+    // The new tree is shown, and the window is still in Projects.
+    assert fake.names() == ["kept.txt"]
+    fake.send(.Up)
+    assert fake.names() == ["new.iso", "Projects/"]
+    fake.frame()
+}
+
+test "an answer for an older reading changes nothing" {
+    let fake = Fake.files_read()
+    let was = fake.state.files.tree.alive
+    let _ = fake.state.files.take(blood_search.files.Note.Found { epoch: 0, anchor: 0, listing: listing_of(1, [Thing { name: "stray", size: 5 }]) }, 1)
+    let _ = fake.state.files.take(blood_search.files.Note.Done { epoch: 0, id: fake.state.files.reading }, 1)
+    assert fake.state.files.tree.alive == was
+    assert !fake.state.files.busy()
+}
+
+test "Cmd+R on the Files side reads the home folder again" {
+    let fake = Fake.files_read()
+    fake.state.files.to_keeper.clear()
+    fake.send(.Reload)
+    assert fake.state.files.epoch == 2
+    assert fake.state.files.to_keeper.len() == 1
+    // It does not read the Claude sessions.
+    assert !fake.state.reload
+}
+
+test "the switch changes sides and the one box keeps its text" {
+    let fake = Fake.files()
+    fake.send(.Typed { text: "demo" })
+    fake.send(.Side { side: .Claude })
+    assert fake.state.side is .Claude
+    assert fake.state.box == "demo" && fake.state.query == "demo"
+    fake.frame()
+    assert fake.scene.focused() == box_id()
+    // What was read while the Claude side is shown still goes in the tree.
+    fake.done(2000000000)
+    fake.send(.Grew)
+    fake.send(.Side { side: .Files })
+    fake.frame()
+    assert fake.names() == ["demo/", "old-demo.zip"]
+    assert fake.state.box == "demo"
+}
+
+test "the timer runs only while something is being read" {
+    let fake = Fake.files()
+    assert fake.state.files.busy()
+    // A reading that says nothing for three seconds may be waiting on a
+    // question from macOS: the footer says so, until the next answer.
+    fake.state.files.tick(fake.state.files.heard_ns + 2000000000)
+    assert files_notice(fake.state) == ""
+    fake.state.files.tick(fake.state.files.heard_ns + 4000000000)
+    assert files_notice(fake.state) == "Still reading: macOS may be asking you about a folder"
+    fake.found(blood_search.files.NONE, 99, [])
+    assert files_notice(fake.state) == ""
+    let read = Fake.files_read()
+    assert !read.state.files.busy()
+}
+
+test "the selection stays on the same thing when the rows change under it" {
+    let fake = Fake.files()
+    fake.send(.Move { by: 2 })
+    assert fake.names()[fake.state.files.selected] == "Pictures/"
+    // Pictures grows past Projects.
+    fake.found(blood_search.files.NONE, 0, [])
+    let epoch = fake.state.files.epoch
+    let _ = fake.state.files.take(blood_search.files.Note.Changed { epoch, path: "/home/me/Pictures", listing: listing_of(0, [Thing { name: "cat.png", size: 2000000 }, Thing { name: "film.mov", size: 900000000 }]) }, 1)
+    fake.send(.Grew)
+    assert fake.names()[1] == "Pictures/"
+    assert fake.state.files.selected == 1
+}
+
+test "dates, sizes and the words after a name" {
+    let fake = Fake.files()
+    // 1798500000 is 2026-12-28 23:20 UTC. One hour east it is the 29th.
+    assert changed_cell(fake.state.files, fake.entry("big.mov")) == "2026-12-28"
+    fake.state.files.zone_s = 3600
+    assert changed_cell(fake.state.files, fake.entry("big.mov")) == "2026-12-29"
+    assert changed_cell(fake.state.files, fake.entry("notes.txt")) == ""
+    assert seconds(12940000000) == "12.9"
+    assert seconds(40000000) == "0.0"
+    assert shown_name(fake.state.files.tree, fake.entry("Projects")) == "Projects/"
+    assert tag_of(fake.state.files.tree, fake.entry("big.mov")) == ""
+}
+
+/// Runs the main loop's Files work (`carry`) until `until` says stop or
+/// `wait_ms` pass.
+fn carry_until(mut files: Files, asks: std.sync.Channel<blood_search.files.Ask>, gate_asks: std.sync.Channel<blood_search.files.Ask>, notes: std.sync.Channel<blood_search.files.Note>, wait_ms: u64, until: |Files| -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.perf.now_ns() + wait_ms * 1000000
+    while std.perf.now_ns() < deadline {
+        let _ = carry(mut files, asks, gate_asks, notes)
+        if until(files) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// The whole Files side on a real, temporary, made-up folder: the two
+/// background tasks, the channels and `carry`, with no window. Returns what
+/// went wrong, or "".
+fn live(root: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks }
+{
+    let asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+    let gate_asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+    let notes = std.sync.Channel.new<blood_search.files.Note>(64)
+    let problem = ""
+    scope {
+        let keeper = fork { blood_search.files.keep(root, 100, asks, notes) }
+        let gate = fork { blood_search.files.gate(gate_asks, notes, blood_search.files.GATE_TICKETS) }
+        problem = live_steps(root, asks, gate_asks, notes)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(gate_asks)
+        std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move gate)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move gate_asks)
+    std.sync.Channel.release(move notes)
+    problem
+}
+
+fn live_steps(root: str, asks: std.sync.Channel<blood_search.files.Ask>, gate_asks: std.sync.Channel<blood_search.files.Ask>, notes: std.sync.Channel<blood_search.files.Note>) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let files = Files.new(root.clone())
+    files.start(std.perf.now_ns())
+    // Documents is held back, read through the gate, and then counted.
+    let ok = carry_until(mut files, asks, gate_asks, notes, 20000) { (f: Files) -> bool => !f.busy() }
+    if !ok { return "the reading did not finish" }
+    let top = files.tree.entries[0]
+    if top.len != 5350 || top.items != 6 || files.tree.at_least(0) { return "the totals are wrong: ${top.len} bytes, ${top.items} items" }
+    if files.home_ns == 0 || files.first_ns == 0 { return "no times were kept" }
+    files.show()
+    if files.lens.rows.len() != 3 { return "the rows are wrong: ${files.lens.rows.len()}" }
+    // A file written inside Documents after it was let go is followed.
+    let wrote = try {
+        std.sys.Fs.write("$root/Documents/new.bin", Vec.filled<u8>(1000, 'x'))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote { return "could not write" }
+    ok = carry_until(mut files, asks, gate_asks, notes, 20000) { (f: Files) -> bool => f.tree.entries[0].len == 6350 }
+    if !ok { return "a new file in Documents was not seen: ${files.tree.entries[0].len}" }
+    // Cmd+R: a fresh tree behind the shown one, then in its place.
+    files.start(std.perf.now_ns())
+    if !files.renewing { return "the second reading shows at once" }
+    ok = carry_until(mut files, asks, gate_asks, notes, 20000) { (f: Files) -> bool => !f.busy() }
+    if !ok { return "the second reading did not finish" }
+    if files.tree.entries[0].len != 6350 || files.tree.entries[0].items != 7 { return "the second reading is wrong: ${files.tree.entries[0].len} bytes" }
+    ""
+}
+
+test "the whole Files side on a real made-up folder: read, gate, follow, read again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, blood_search.files.Kernel, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("window-files")?
+        let made = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all("$made/Documents/letters")?
+        std.sys.Fs.make_dir_all("$made/code")?
+        std.sys.Fs.write("$made/Documents/letters/one.txt", Vec.filled<u8>(4000, 'x'))?
+        std.sys.Fs.write("$made/code/main.blood", Vec.filled<u8>(1300, 'x'))?
+        std.sys.Fs.write("$made/top.txt", Vec.filled<u8>(50, 'x'))?
+        let root = std.sys.Fs.resolve(made)?
+        assert live(root) == ""
+    }
+}
