@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     // The one C function declared here: the setting that stops iCloud downloads.
     ffi: Ffi { symbols: ["setiopolicy_np"] }
-    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }, Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }]
+    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }, Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }, Dep { name: "blood_search", source: .Path { path: ".." }, allow_ffi: true }]
 }
