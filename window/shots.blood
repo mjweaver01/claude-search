@@ -36,6 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             state.open_h = 1000.0
         }
         state.dark = !flags.contains("--light")
+        state.on_files = false
         turn(mut runner, mut state)
         send(mut runner, mut state, .Started)
         state.reload = false
@@ -88,6 +89,29 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         send(mut runner, mut state, .Typed { text: "fox" })
         send(mut runner, mut state, .Wheel { dy: 700.0 })
         shot(mut runner, mut state, out, "8-wheel")
+        // The Files side, over a made-up home folder.
+        state.files = blood_search.window.Files.made_up(60000)
+        send(mut runner, mut state, .Side { files: true })
+        send(mut runner, mut state, .Resized { height: state.open_h })
+        send(mut runner, mut state, .Grew)
+        shot(mut runner, mut state, out, "f1-home")
+        send(mut runner, mut state, .Move { by: 1 })
+        send(mut runner, mut state, .OpenRow)
+        send(mut runner, mut state, .Move { by: 2 })
+        shot(mut runner, mut state, out, "f2-in-a-folder")
+        send(mut runner, mut state, .Go { entry: 0 })
+        send(mut runner, mut state, .Typed { text: "holiday mov >1gb" })
+        send(mut runner, mut state, .Move { by: 2 })
+        shot(mut runner, mut state, out, "f3-search")
+        send(mut runner, mut state, .Typed { text: "" })
+        send(mut runner, mut state, .OnlyKind { kind: .Folders })
+        send(mut runner, mut state, .SortBy { column: .Items })
+        shot(mut runner, mut state, out, "f4-folders-by-items")
+        send(mut runner, mut state, .OnlyKind { kind: .All })
+        send(mut runner, mut state, .SortBy { column: .Size })
+        state.files.step = .Asking
+        state.files.asking = blood_search.window.Gated { path: "/Users/me/Documents", label: "Documents" }
+        shot(mut runner, mut state, out, "f5-waiting")
         0
     }
 }

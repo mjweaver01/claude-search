@@ -16,6 +16,9 @@ const WINDOW_W: f32 = 1100.0
 const WINDOW_H: f32 = 680.0
 const RESULTS_W: f32 = 460.0
 
+/// The width of the Files / Claude switch left of the box.
+const SWITCH_W: f32 = 150.0
+
 /// Everything above and below the list: 12 padding, the 34 box, two gaps of
 /// 8, the 16 footer, 12 padding. The list's height is the window's less this:
 /// `LIST_H` when the window opens.
@@ -25,6 +28,22 @@ const LIST_H: f32 = 462.0
 
 /// How often the window looks for new and changed sessions, in nanoseconds.
 const LOOK_NS: u64 = 2000000000
+
+/// How often the window takes in what the Files side read, in
+/// milliseconds, while a read runs, and for how long each time at most.
+const FILES_TICK_MS: i64 = 50
+const FILES_TAKE_NS: u64 = 8000000
+
+/// While a read runs, the rows are worked out again this often, in
+/// nanoseconds.
+const SHOW_NS: u64 = 250000000
+
+/// How many folders' listings may wait for the window before the readers
+/// wait for the window.
+const NOTES_WAITING: u64 = 4096
+
+/// How long the watcher gathers changes on disk before it reports them.
+const GATHER_MS: u64 = 1000
 
 /// The line of filter chips under the search box.
 const FILTERS_H: f32 = 22.0
@@ -100,6 +119,34 @@ pub enum Msg {
     /// The main loop measured how far the Mac's title bar reaches down
     /// into the window. It is 0 in full screen.
     Titlebar { top: f32 },
+    /// Cmd+1 and Cmd+2, or a click on the switch: show the Files side or
+    /// the Claude side.
+    Side { files: bool },
+    /// The Files timer while something is being read. It only gives the
+    /// main loop a turn, and the loop takes in what was read.
+    Tick,
+    /// The main loop took in what was read: work the rows out again.
+    Grew,
+    /// Files: Return on the selected row.
+    OpenRow,
+    /// Files: Cmd+Up, out of the current folder.
+    Up,
+    /// Files: a click on a folder of the path line.
+    Go { entry: u32 },
+    /// Files: a click on a column's heading.
+    SortBy { column: blood_search.files.Column },
+    /// Files: the All, Files and Folders buttons.
+    OnlyKind { kind: blood_search.files.Kind },
+    /// Files: a size button. `word` is what it writes in the box, as `>1gb`.
+    OnlySize { word: str },
+    /// Files: Cmd+Return, show the selected thing in Finder.
+    Reveal,
+    /// Files: Cmd+C, copy the selected thing's path.
+    CopyPath,
+    /// Files: the button that reads other apps' data.
+    ReadHeld,
+    /// The main loop tried to open a file or show it in Finder.
+    Opened { problem: str },
 }
 
 pub struct State {
@@ -146,10 +193,19 @@ pub struct State {
     open_h: f32 = WINDOW_H,
     /// True once Cmd+D chose a mode: the Mac's setting no longer changes it.
     pinned: bool = false,
+    /// Which side is shown, and everything the Files side remembers
+    /// (files_view.blood).
+    on_files: bool = true,
+    files: Files,
 }
 
 pub fn State.new(move claude_dir: str) -> State {
-    State { claude_dir, list: list_of(0, LIST_H) }
+    State.at(move claude_dir, "/")
+}
+
+/// The same, with my home folder for the Files side.
+pub fn State.at(move claude_dir: str, move home: str) -> State {
+    State { claude_dir, list: list_of(0, LIST_H), files: Files.new(move home) }
 }
 
 /// The selected result, when there is one.
@@ -166,51 +222,157 @@ fn list_of(count: u64, view_h: f32) -> ui.VList {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.SystemProcess, blood_search.files.Kernel, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
-        let state = State.new(blood_search.claude_home())
+        let home = home_folder()
+        let state = State.at(blood_search.claude_home(), home.clone())
+        // Before any folder is read: tell macOS never to download a file
+        // kept in iCloud on this program's account.
+        state.files.guarded = blood_search.files.never_download()
+        state.files.zone_s = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => 0 }
         let open = runner.next(mut state, shell, draw, on)
         if !runner.is_open(.Main) { return 2 }
-        let _ = runner.send(mut state, .Main, .Started, on)
-        let library = Library.new(state.claude_dir)
-        // `next` waits for something to happen. Waiting at most a second
-        // lets the loop come round to look for new sessions with no timer
-        // message, so a look that finds nothing draws nothing.
-        runner.set_idle_wait_ms(1000)
-        let looked_ns = std.perf.now_ns()
-        while open {
-            // `on` cannot read files: it only notes what it wants. The
-            // reading happens here, between turns, and comes back as a Msg.
-            if state.reload {
-                state.reload = false
-                state.look = false
-                let started = std.perf.now_ns()
-                library = Library.new(state.claude_dir)
-                let _ = library.refresh()
-                state.corpus = library.corpus()
-                let _ = runner.send(mut state, .Main, .System { dark: system_dark() }, on)
-                let _ = runner.send(mut state, .Main, .Today { day: today() }, on)
-                let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
-            }
-            if state.ready && (state.look || std.perf.now_ns() - looked_ns >= LOOK_NS) {
-                state.look = false
-                looked_ns = std.perf.now_ns()
-                // Most looks find nothing new and end here, having only
-                // listed the folder.
-                if library.refresh() {
-                    let anchor = state.anchor()
+        // The Files side reads on two tasks of its own (files/keep.blood),
+        // so the window never waits for the disk. Asks go out on two
+        // channels and everything read comes back on one.
+        let asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+        let gate_asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+        let notes = std.sync.Channel.new<blood_search.files.Note>(NOTES_WAITING)
+        scope {
+            let keeper = fork { blood_search.files.keep(home, GATHER_MS, asks, notes) }
+            let gate = fork { blood_search.files.gate(gate_asks, notes, blood_search.files.GATE_TICKETS) }
+            let _ = runner.send(mut state, .Main, .Started, on)
+            let library = Library.new(state.claude_dir)
+            // `next` waits for something to happen. Waiting at most a second
+            // lets the loop come round to look for new sessions with no timer
+            // message, so a look that finds nothing draws nothing.
+            runner.set_idle_wait_ms(1000)
+            let looked_ns = std.perf.now_ns()
+            let shown_ns = std.perf.now_ns()
+            let unseen = false
+            while open {
+                // `on` cannot read files: it only notes what it wants. The
+                // reading happens here, between turns, and comes back as a Msg.
+                if state.reload {
+                    state.reload = false
+                    state.look = false
+                    let started = std.perf.now_ns()
+                    library = Library.new(state.claude_dir)
+                    let _ = library.refresh()
                     state.corpus = library.corpus()
-                    let _ = runner.send(mut state, .Main, .Refreshed { anchor }, on)
+                    let _ = runner.send(mut state, .Main, .System { dark: system_dark() }, on)
+                    let _ = runner.send(mut state, .Main, .Today { day: today() }, on)
+                    let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
                 }
-                let day = today()
-                if day != state.today { let _ = runner.send(mut state, .Main, .Today { day }, on) }
+                if state.ready && (state.look || std.perf.now_ns() - looked_ns >= LOOK_NS) {
+                    state.look = false
+                    looked_ns = std.perf.now_ns()
+                    // Most looks find nothing new and end here, having only
+                    // listed the folder.
+                    if library.refresh() {
+                        let anchor = state.anchor()
+                        state.corpus = library.corpus()
+                        let _ = runner.send(mut state, .Main, .Refreshed { anchor }, on)
+                    }
+                    let day = today()
+                    if day != state.today { let _ = runner.send(mut state, .Main, .Today { day }, on) }
+                }
+                // The Files side: take in what was read, send out what to
+                // read next. The rows are worked out again a few times a
+                // second while a read runs, and at once when it ends.
+                let took = carry(mut state.files, asks, gate_asks, notes)
+                if took.changed { unseen = true }
+                let now = std.perf.now_ns()
+                if unseen && (!state.files.busy() || now - shown_ns >= SHOW_NS) {
+                    unseen = false
+                    shown_ns = now
+                    let _ = runner.send(mut state, .Main, .Grew, on)
+                }
+                // More is waiting than one turn takes in: come round again
+                // soon, not after the long wait.
+                runner.set_idle_wait_ms(if took.more { 5 } else { 1000 })
+                open_out(mut runner, mut state)
+                copy_out(mut runner, mut state)
+                clear_titlebar(mut runner, mut state)
+                open = runner.next(mut state, shell, draw, on)
             }
-            copy_out(mut runner, mut state)
-            clear_titlebar(mut runner, mut state)
-            open = runner.next(mut state, shell, draw, on)
+            // The window is closed. A task may be waiting inside macOS for a
+            // person to answer a question, for as long as they like, so the
+            // program does not wait for its tasks: it ends here.
+            std.os.exit(0)
+            std.sync.Channel.close(asks)
+            std.sync.Channel.close(gate_asks)
+            std.tasks.Task.join_ok(move keeper)
+            std.tasks.Task.join_ok(move gate)
         }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move gate_asks)
+        std.sync.Channel.release(move notes)
         0
+    }
+}
+
+/// My home folder as the disk spells it, with links followed. The watcher
+/// reports paths spelled that way, and they have to match the tree's.
+///
+/// `BLOOD_SEARCH_ROOT=/some/folder` shows that folder in place of my home.
+pub fn home_folder() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("BLOOD_SEARCH_ROOT") ?? std.sys.Env.var("HOME") ?? "/"
+    std.sys.Fs.resolve(home) catch { std.sys.IoError { .. } => home }
+}
+
+/// What one turn of `carry` did.
+pub struct Carried { changed: bool = false, more: bool = false }
+
+/// One turn of the Files side's work: what the tasks read goes into the
+/// tree, for at most FILES_TAKE_NS, then the asks go out. Nothing here
+/// waits: `try_recv` answers at once, and the asks' channels have no limit.
+pub fn carry(mut files: Files, asks: std.sync.Channel<blood_search.files.Ask>, gate_asks: std.sync.Channel<blood_search.files.Ask>, notes: std.sync.Channel<blood_search.files.Note>) -> Carried {
+    let out = Carried {}
+    let until = std.perf.now_ns() + FILES_TAKE_NS
+    loop {
+        let note = match notes.try_recv() {
+            .Ok(note) => note,
+            .Err(_) => break,
+        }
+        let now = std.perf.now_ns()
+        if files.take(move note, now) { out.changed = true }
+        if now >= until {
+            out.more = true
+            break
+        }
+    }
+    for ask in move std.mem.take(mut files.to_keeper) { let _ = asks.send(move ask) }
+    for ask in move std.mem.take(mut files.to_gate) { let _ = gate_asks.send(move ask) }
+    out
+}
+
+/// Opens the file in `state.files.open` the way a double-click in Finder
+/// does, and shows `state.files.reveal` in Finder. The path is handed to
+/// `/usr/bin/open` as one argument: no shell reads it, so no character in a
+/// name can mean anything.
+pub fn open_out(mut runner: ui.app.Runner<Win, Msg>, mut state: State) needs { ui.WindowHost, std.sys.Process, ui.desktop.Host } {
+    if !state.files.open.is_empty() {
+        let path = std.mem.take(mut state.files.open)
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args.push(path)
+        let problem = try {
+            let _ = std.sys.Process.run(cmd)?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "Could not open it",
+            std.sys.Nonzero { .. } => "macOS has no app to open it with",
+        }
+        let _ = runner.send(mut state, .Main, .Opened { problem }, on)
+    }
+    if !state.files.reveal.is_empty() {
+        let path = std.mem.take(mut state.files.reveal)
+        let problem = try {
+            ui.desktop.reveal_file(path)?
+            ""
+        } catch { _ => "Could not show it in Finder" }
+        let _ = runner.send(mut state, .Main, .Opened { problem }, on)
     }
 }
 
@@ -272,6 +434,9 @@ pub fn shell(state: State, mut sh: ui.app.Shell<Win, Msg>) {
         capacity: NODES,
     })
     sh.on_change { info => Msg.Resized { height: info.h } }
+    // While folders are being read, a timer gives the main loop a turn many
+    // times a second to take in what was read. At rest there is no timer.
+    if state.files.busy() { sh.every("files", std.time.millis(FILES_TICK_MS), Msg.Tick) }
 }
 
 pub fn draw(_win: Win, state: State, mut v: ui.View<Msg>) {
@@ -285,25 +450,62 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
     let pad = ui.Insets { left: 12.0, top: top_pad(state), right: 12.0, bottom: 12.0, specified: true }
     let root = v.style(ui.Style { bg: .Some(theme.bg), pad })
     v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
-        v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
-        // `on_key` right after the field wins over the field's own keys, so
-        // Up and Down move the selection and the cursor stays in the box.
-        v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
-        v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
-        v.on_key(.PageUp, ui.Mods {}, Msg.Move { by: 0 - page_rows(state) })
-        v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page_rows(state) })
-        v.on_key(.Enter, ui.Mods {}, Msg.Copy)
-        v.on_key(.Escape, ui.Mods {}, Msg.Escape)
-        draw_filters(state, theme, mut v)
-        draw_chart(state, theme, mut v)
-        v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-            draw_results(state, theme, mut v)
-            draw_preview(state, theme, mut v)
+        // The switch and the box share the top line. Both sides use the
+        // same box, each with its own text in it.
+        v.row("bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
+            draw_switch(state, theme, mut v)
+            if state.on_files {
+                v.field("q", "Search names, or a size: >1gb", state.files.lens.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
+                files_keys(state, mut v)
+            } else {
+                v.field("q", "Search", state.query, ui.FieldSpec {}) { move text => Msg.Typed { text } }
+                // `on_key` right after the field wins over the field's own
+                // keys, so Up and Down move the selection and the cursor
+                // stays in the box.
+                v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+                v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+                v.on_key(.PageUp, ui.Mods {}, Msg.Move { by: 0 - page_rows(state) })
+                v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page_rows(state) })
+                v.on_key(.Enter, ui.Mods {}, Msg.Copy)
+                v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+            }
         }
-        draw_footer(state, theme, mut v)
+        if state.on_files {
+            draw_files(state, theme, mut v)
+        } else {
+            draw_filters(state, theme, mut v)
+            draw_chart(state, theme, mut v)
+            v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                draw_results(state, theme, mut v)
+                draw_preview(state, theme, mut v)
+            }
+            draw_footer(state, theme, mut v)
+        }
     }
+    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.Side { files: true })
+    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.Side { files: false })
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
     v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.FlipTheme)
+}
+
+/// The switch between the two sides: two words in one rounded box, the
+/// shown side's word lit.
+fn draw_switch(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { radius: 8.0, border: .Some(theme.border), border_w: 1.0, pad: ui.Insets.all(2.0) })
+    let base = ui.Style { radius: 6.0, font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
+    let off = v.style(base)
+    let lit = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), ..base })
+    v.row("side", ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: 30.0 }, gap: 2.0, style: frame }) { mut v =>
+        side(mut v, "Files", if state.on_files { lit } else { off }, true)
+        side(mut v, "Claude", if state.on_files { off } else { lit }, false)
+    }
+}
+
+fn side(mut v: ui.View<Msg>, label: str, style: ui.StyleId, files: bool) {
+    v.row(label, ui.Box { h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(Msg.Side { files })
+        v.text("label", label, style)
+    }
 }
 
 pub fn theme_of(state: State) -> ui.Theme {
@@ -636,10 +838,37 @@ pub fn millis(ns: u64) -> str {
 /// Changes the state for one message. It reads no files and asks for no
 /// services, so the tests can call it without a window.
 pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // What belongs to neither side or to both comes first.
+    let msg = match move msg {
+        .Side { files } => {
+            state.on_files = files
+            state.notice = ""
+            cmds.focus(box_id())
+            return
+        }
+        .Tick => return,
+        .Grew => {
+            state.files.show()
+            return
+        }
+        .Opened { problem } => {
+            state.notice = problem
+            return
+        }
+        other => other,
+    }
+    // The Files side takes its messages. The rest are the Claude side's.
+    let msg = if state.on_files {
+        let .Some(left) = on_files(mut state, move msg, mut cmds) else { return }
+        left
+    } else {
+        msg
+    }
     match move msg {
         .Started => {
             cmds.focus(box_id())
             state.reload = true
+            state.files.start(std.perf.now_ns())
         }
         .Typed { text } => {
             state.query = text
@@ -717,6 +946,9 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.dark = !state.dark
             state.pinned = true
         }
+        // Files messages that arrive while the Claude side is shown, and
+        // the ones handled above.
+        _ => {}
     }
 }
 
@@ -732,10 +964,11 @@ fn fit(mut state: State) {
     state.view_h = std.num.max(state.window_h - CHROME_H - (top_pad(state) - 12.0), ROW_H)
     state.list.view = ui.engine.height_units(state.view_h)
     reveal(mut state)
+    state.files.fit(state.window_h, top_pad(state))
 }
 
 /// The search box, named by the keys on the way down to it.
-pub fn box_id() -> ui.Id { ui.key("root").child("q") }
+pub fn box_id() -> ui.Id { ui.key("root").child("bar").child("q") }
 
 /// Selects row `row`, kept inside the list, and scrolls it into view.
 fn select(mut state: State, row: i64) {

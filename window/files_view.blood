@@ -1,0 +1,724 @@
+namespace blood_search.window
+
+// The Files side of the window: what takes the space under my home folder.
+// Read this file top to bottom:
+//   Files        what this side remembers between frames
+//   start, take  the reading: what to ask the background tasks for, and
+//                what to do with each answer
+//   show         the rows on screen, worked out again
+//   on_files     changes the Files for one Msg
+//   draw_files   turns it into boxes and text
+// The reading itself is in the `files` package: this file never touches
+// the disk. The main loop carries the asks out and the answers in.
+
+/// The height of one row of the Files list, in points.
+pub const FILE_ROW_H: f32 = 26.0
+
+/// Everything above and below the Files list: 12 padding, the 34 box, the
+/// 22 path line, the 22 chips, the 20 headings, the 16 footer, five gaps of
+/// 8, 12 padding.
+const FILES_CHROME_H: f32 = 178.0
+
+/// The widths of the columns right of the name.
+const SIZE_W: f32 = 230.0
+const ITEMS_W: f32 = 90.0
+const CHANGED_W: f32 = 96.0
+
+/// The sizes the buttons under the box stand for, in bytes.
+const SIZE_100_MB: u64 = 100000000
+const SIZE_1_GB: u64 = 1000000000
+
+/// How many times in a row the window reads everything again by itself
+/// after changes were missed, before it leaves that to Cmd+R.
+const FRESH_READS: u64 = 2
+
+/// Where the reading is.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Nothing is being read.
+    Resting,
+    /// The home folder, without the folders macOS asks about.
+    Home,
+    /// One folder macOS may ask about. A person may be deciding right now.
+    Asking,
+}
+
+/// A folder that is read by itself, after everything else, because macOS
+/// may ask before it lets the window in.
+pub struct Gated {
+    path: str,
+    /// What the footer calls it: "Documents".
+    label: str,
+    /// Stop after two long waits: more questions than that go behind a button.
+    careful: bool = false,
+}
+
+pub struct Files {
+    /// My home folder, as the disk itself spells it.
+    home: str,
+    /// What is shown.
+    tree: blood_search.files.Tree,
+    /// Which reading the tree belongs to. Answers to an older one are dropped.
+    epoch: u32 = 0,
+    /// A fresh tree being read to take the place of `tree`, while `renewing`.
+    next: blood_search.files.Tree,
+    renewing: bool = false,
+    lens: blood_search.files.Lens = blood_search.files.Lens {},
+    list: ui.VList,
+    /// Which row is selected: an index into `lens.rows`.
+    selected: u64 = 0,
+    view_h: f32 = 0.0,
+    step: Step = .Resting,
+    /// The read that `step` waits for, and the last number given to a read.
+    reading: u32 = 0,
+    last_id: u32 = 0,
+    /// Folders still to read one at a time, first one first.
+    queue: Vec<Gated> = [],
+    /// The one being read now, while `step` is `Asking`.
+    asking: Gated = Gated { path: "", label: "" },
+    /// Other apps' folders that wait behind the button.
+    behind_button: u64 = 0,
+    /// When the reading started, and how long each part took. `first_ns` is
+    /// the time to the first answer, `home_ns` the time for the home folder
+    /// without the folders macOS asks about, `asked_ns` the time for those,
+    /// with the time a person took to answer.
+    started_ns: u64 = 0,
+    first_ns: u64 = 0,
+    home_ns: u64 = 0,
+    asked_ns: u64 = 0,
+    asked_from_ns: u64 = 0,
+    /// False when changes on disk are not being followed.
+    watching: bool = true,
+    /// Changes were missed: what is shown may be wrong until a fresh read.
+    stale: bool = false,
+    fresh_reads: u64 = 0,
+    /// False when macOS refused the switch that keeps iCloud files from
+    /// being downloaded. They are still never opened.
+    guarded: bool = true,
+    /// Work for the main loop: asks for the two background tasks, a file to
+    /// open, a thing to show in Finder.
+    to_keeper: Vec<blood_search.files.Ask> = [],
+    to_gate: Vec<blood_search.files.Ask> = [],
+    open: str = "",
+    reveal: str = "",
+    /// How far my clock is from UTC, in seconds, for the dates.
+    zone_s: i64 = 0,
+}
+
+pub fn Files.new(move home: str) -> Files {
+    Files {
+        tree: blood_search.files.Tree.new(home.clone()),
+        next: blood_search.files.Tree.new(home.clone()),
+        list: file_list(0, 0.0),
+        home,
+    }
+}
+
+/// A list of `count` rows of the same height.
+fn file_list(count: u64, view_h: f32) -> ui.VList {
+    let heights: Vec<i64> = [ui.engine.units(FILE_ROW_H) for _ in 0..count]
+    let heads: Vec<bool> = [false for _ in 0..count]
+    ui.VList.from(count, 0, heights, heads, view_h, FILE_ROW_H * 4.0)
+}
+
+/// True while something is being read: the window then takes answers in
+/// many times a second.
+pub fn Files.busy(files: Files) -> bool { !(files.step is .Resting) }
+
+/// The folders macOS may ask about, in the order they are read, and other
+/// apps' data last. Each is held back from the first read.
+pub fn gated_folders(home: str) -> Vec<Gated> {
+    [
+        Gated { path: "$home/Desktop", label: "Desktop" },
+        Gated { path: "$home/Documents", label: "Documents" },
+        Gated { path: "$home/Downloads", label: "Downloads" },
+        Gated { path: "$home/Library/Mobile Documents", label: "iCloud Drive" },
+        Gated { path: "$home/Library/CloudStorage", label: "cloud storage" },
+        Gated { path: "$home/Library/Containers", label: "other apps' data", careful: true },
+        Gated { path: "$home/Library/Group Containers", label: "other apps' data", careful: true },
+    ]
+}
+
+/// Starts reading the home folder from nothing. The first time the tree
+/// fills on screen. Later the old tree stays on screen until the new one
+/// is whole.
+pub fn Files.start(mut files: Files, now_ns: u64) {
+    files.epoch += 1
+    let fresh = blood_search.files.Tree.new(files.home.clone())
+    if files.epoch == 1 {
+        files.tree = fresh
+        files.renewing = false
+    } else {
+        files.next = fresh
+        files.renewing = true
+    }
+    files.queue = gated_folders(files.home)
+    let hold: Vec<str> = [gated.path.clone() for gated in files.queue]
+    files.step = .Home
+    files.last_id += 1
+    files.reading = files.last_id
+    files.to_keeper.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.reading, path: files.home.clone(), anchor: 0, hold, careful: false })
+    files.started_ns = now_ns
+    files.first_ns = 0
+    files.home_ns = 0
+    files.asked_ns = 0
+    files.behind_button = 0
+    files.stale = false
+}
+
+/// Takes in one answer from the background tasks. True when what is on
+/// screen may have changed.
+pub fn Files.take(mut files: Files, move note: blood_search.files.Note, now_ns: u64) -> bool {
+    let wanted: Vec<u32> = []
+    let took = if files.renewing {
+        files.next.take(move note, files.epoch, mut wanted)
+    } else {
+        files.tree.take(move note, files.epoch, mut wanted)
+    }
+    // A folder that appeared after its parent was read: ask for it.
+    for folder in wanted {
+        files.last_id += 1
+        let path = if files.renewing { files.next.path(folder) } else { files.tree.path(folder) }
+        files.to_keeper.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.last_id, path, anchor: folder, hold: [], careful: false })
+    }
+    match took {
+        .Nothing => false,
+        .Changed => {
+            if files.first_ns == 0 { files.first_ns = std.num.max(since(now_ns, files.started_ns), 1) }
+            !files.renewing
+        }
+        .Done { id } => {
+            if id != files.reading || files.step is .Resting { return false }
+            files.advance(now_ns)
+            true
+        }
+        .Lost => {
+            files.stale = true
+            // While a read runs, the fresh one waits for it to end.
+            if files.step is .Resting { files.read_again(now_ns) }
+            true
+        }
+        .Watching { on } => {
+            files.watching = on
+            true
+        }
+    }
+}
+
+/// Changes were missed. Reads everything again, unless that just happened
+/// twice: on a disk that busy it would never end.
+fn Files.read_again(mut files: Files, now_ns: u64) {
+    if files.fresh_reads >= FRESH_READS { return }
+    files.fresh_reads += 1
+    files.start(now_ns)
+}
+
+/// The read that `step` waited for is finished: start the next folder that
+/// macOS may ask about, or finish.
+fn Files.advance(mut files: Files, now_ns: u64) {
+    if files.step is .Home { files.home_ns = since(now_ns, files.started_ns) }
+    if files.step is .Asking {
+        files.asked_ns += since(now_ns, files.asked_from_ns)
+        // Changes inside it count from now on.
+        files.to_keeper.push(blood_search.files.Ask.Release { path: files.asking.path.clone() })
+    }
+    // The queue is taken whole and the rest put back: `Vec.remove` can fail.
+    let queue = std.mem.take(mut files.queue)
+    let at = 0
+    while at < queue.len() {
+        let gated = Gated { path: queue[at].path.clone(), label: queue[at].label.clone(), careful: queue[at].careful }
+        at += 1
+        // Only a folder that is there and still held back is read.
+        let found = if files.renewing { files.next.find(gated.path) } else { files.tree.find(gated.path) }
+        let .Some(anchor) = found else { continue }
+        let held = if files.renewing { files.next.has(anchor, blood_search.files.HELD) } else { files.tree.has(anchor, blood_search.files.HELD) }
+        if !held { continue }
+        files.last_id += 1
+        files.reading = files.last_id
+        files.to_gate.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.reading, path: gated.path.clone(), anchor, hold: [], careful: gated.careful })
+        files.asking = gated
+        files.asked_from_ns = now_ns
+        files.step = .Asking
+        while at < queue.len() {
+            files.queue.push(Gated { path: queue[at].path.clone(), label: queue[at].label.clone(), careful: queue[at].careful })
+            at += 1
+        }
+        return
+    }
+    files.finish(now_ns)
+}
+
+/// Everything asked for has been read.
+fn Files.finish(mut files: Files, now_ns: u64) {
+    files.step = .Resting
+    files.asking = Gated { path: "", label: "" }
+    if files.renewing {
+        // The fresh tree takes the old one's place. The folder on screen
+        // is found again by its path: its number is not the same.
+        let here = files.tree.path(files.lens.here)
+        files.tree = std.mem.replace(mut files.next, blood_search.files.Tree.new(files.home.clone()))
+        files.renewing = false
+        files.lens.here = files.tree.find(here) ?? 0
+    }
+    files.behind_button = held_folders(files.tree).len()
+    if files.stale {
+        files.read_again(now_ns)
+    } else {
+        files.fresh_reads = 0
+    }
+}
+
+/// The folders still held back: other apps' data that raised more than one
+/// question.
+pub fn held_folders(tree: blood_search.files.Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if tree.waiting == 0 { return out }
+    for i in 0..tree.len() {
+        let flags = tree.entries[i].flags
+        if (flags & blood_search.files.HELD) != 0 && (flags & blood_search.files.DEAD) == 0 { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// The button: read what is still held back, one folder at a time, however
+/// many questions that raises.
+fn Files.read_held(mut files: Files, now_ns: u64) {
+    if files.busy() { return }
+    for folder in held_folders(files.tree) {
+        files.queue.push(Gated { path: files.tree.path(folder), label: "other apps' data" })
+    }
+    files.behind_button = 0
+    if files.queue.is_empty() { return }
+    // `advance` starts the first one. Nothing was being read, so it has
+    // nothing to finish first.
+    files.advance(now_ns)
+}
+
+/// Works the rows out again and keeps the selection on the same thing.
+pub fn Files.show(mut files: Files) {
+    let was = files.chosen()
+    let offset = files.list.offset()
+    files.lens.refresh(files.tree)
+    files.list = file_list(files.lens.rows.len(), files.view_h)
+    files.selected = 0
+    if was is .Some(entry) {
+        for i in 0..files.lens.rows.len() {
+            if files.lens.rows[i] == entry {
+                files.selected = i
+                let _ = files.list.scroll_to(offset)
+                break
+            }
+        }
+    }
+}
+
+/// The rows for a new question: the selection and the list start at the top.
+fn Files.show_from_top(mut files: Files) {
+    files.lens.refresh(files.tree)
+    files.list = file_list(files.lens.rows.len(), files.view_h)
+    files.selected = 0
+}
+
+/// The selected thing: its number in the tree.
+pub fn Files.chosen(files: Files) -> Option<u32> {
+    if files.selected < files.lens.rows.len() { .Some(files.lens.rows[files.selected]) } else { .None }
+}
+
+/// Selects row `row`, kept inside the list, and scrolls it into view.
+fn Files.select(mut files: Files, row: i64) {
+    if files.lens.rows.is_empty() { return }
+    files.selected = std.num.clamp(row, 0, files.lens.rows.len().to_i64() - 1).to_u64()
+    files.reveal_row()
+}
+
+fn Files.reveal_row(mut files: Files) {
+    let top = files.selected.to_i64() * ui.engine.units(FILE_ROW_H)
+    let bottom = top + ui.engine.units(FILE_ROW_H)
+    let offset = files.list.offset()
+    if top < offset {
+        let _ = files.list.scroll_to(top)
+    } else if bottom > offset + files.list.view {
+        let _ = files.list.scroll_to(bottom - files.list.view)
+    }
+}
+
+/// The list's height for a window this tall.
+pub fn Files.fit(mut files: Files, window_h: f32, top: f32) {
+    files.view_h = std.num.max(window_h - FILES_CHROME_H - (top - 12.0), FILE_ROW_H)
+    files.list.view = ui.engine.height_units(files.view_h)
+    files.reveal_row()
+}
+
+/// Return: into a folder, or leave a file's path for the main loop to open.
+fn Files.open_row(mut files: Files) {
+    let .Some(entry) = files.chosen() else { return }
+    if files.tree.is_dir(entry) {
+        files.lens.enter(files.tree, entry)
+        files.show_from_top()
+    } else {
+        files.open = files.tree.path(entry)
+    }
+}
+
+/// Changes the Files side for one message. Gives the message back when it
+/// is not one for this side.
+pub fn on_files(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Msg> {
+    match move msg {
+        .Typed { text } => {
+            state.files.lens.query = text
+            state.notice = ""
+            state.files.show_from_top()
+        }
+        .Wheel { dy } => { let _ = state.files.list.scroll_by(dy) }
+        .Move { by } => {
+            state.notice = ""
+            state.files.select(state.files.selected.to_i64() + by)
+        }
+        .Pick { row } => {
+            state.notice = ""
+            state.files.select(row.to_i64())
+            cmds.focus(box_id())
+        }
+        .Escape => {
+            if state.files.lens.query.is_empty() {
+                cmds.quit()
+            } else {
+                state.files.lens.query = ""
+                state.notice = ""
+                state.files.show_from_top()
+            }
+        }
+        .Reload => {
+            state.notice = ""
+            state.files.fresh_reads = 0
+            state.files.start(std.perf.now_ns())
+        }
+        .OpenRow => {
+            state.notice = ""
+            state.files.open_row()
+        }
+        .Up => {
+            // Leaving a folder puts the selection on it.
+            let was = state.files.lens.here
+            if state.files.lens.up(state.files.tree) {
+                state.files.show_from_top()
+                for i in 0..state.files.lens.rows.len() {
+                    if state.files.lens.rows[i] == was { state.files.select(i.to_i64()) }
+                }
+            }
+        }
+        .Go { entry } => {
+            state.files.lens.enter(state.files.tree, entry)
+            state.files.show_from_top()
+            cmds.focus(box_id())
+        }
+        .SortBy { column } => {
+            state.files.lens.sort_by(state.files.tree, column)
+            state.files.show_from_top()
+            cmds.focus(box_id())
+        }
+        .OnlyKind { kind } => {
+            state.files.lens.kind = kind
+            state.files.show_from_top()
+            cmds.focus(box_id())
+        }
+        .OnlySize { word } => {
+            state.files.lens.query = blood_search.files.with_size(state.files.lens.query, word)
+            state.files.show_from_top()
+            cmds.focus(box_id())
+        }
+        .Reveal => {
+            if state.files.chosen() is .Some(entry) { state.files.reveal = state.files.tree.path(entry) }
+        }
+        .CopyPath => {
+            if state.files.chosen() is .Some(entry) { state.copy = state.files.tree.path(entry) }
+        }
+        .ReadHeld => {
+            state.files.read_held(std.perf.now_ns())
+            cmds.focus(box_id())
+        }
+        other => return .Some(other),
+    }
+    .None
+}
+
+/// The Files side, under the bar with the switch and the box.
+pub fn draw_files(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    draw_trail(state, theme, mut v)
+    draw_file_chips(state, theme, mut v)
+    draw_headings(state, theme, mut v)
+    draw_file_rows(state, theme, mut v)
+    draw_files_footer(state, theme, mut v)
+}
+
+/// The keys of the Files side. They go right after the box, like the
+/// Claude side's, so they win over the box's own keys.
+pub fn files_keys(state: State, mut v: ui.View<Msg>) {
+    let page = std.num.max((state.files.view_h / FILE_ROW_H).to_i64() - 1, 1)
+    v.on_key(.Up, ui.Mods { cmd: true }, Msg.Up)
+    v.on_key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+    v.on_key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, Msg.CopyPath)
+    v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+    v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+    v.on_key(.PageUp, ui.Mods {}, Msg.Move { by: 0 - page })
+    v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page })
+    v.on_key(.Enter, ui.Mods {}, Msg.OpenRow)
+    v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+}
+
+/// The path line: every folder from my home down to the current one. A
+/// click on one goes there.
+fn draw_trail(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let files = state.files
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let crumb = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_REGULAR), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.08)) })
+    let last = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let trail = files.lens.trail(files.tree)
+    v.row("trail", ui.Box { h: .Fixed { pt: 22.0 }, gap: 2.0, align: .Center, style: clipped }) { mut v =>
+        for i in 0..trail.len() {
+            let entry = trail[i]
+            let name = if entry == 0 { "Home" } else { files.tree.name(entry) }
+            let here = i + 1 == trail.len()
+            if i > 0 { v.text("sep $i", "›", muted) }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(5.0, 0.0), align: .Center, style: if here { last } else { crumb } }) { mut v =>
+                if !here { v.on_click(Msg.Go { entry }) }
+                v.text("name", name, if here { last } else { crumb })
+            }
+        }
+        if files.lens.asked.deep() { v.text("deep", "  everything below that matches", muted) }
+    }
+}
+
+/// The size and kind buttons. Like the Claude side's chips they hold no
+/// state: a size button writes `>1gb` in the box, and is lit when the box
+/// says so.
+fn draw_file_chips(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let files = state.files
+    let base = ui.Style { radius: 6.0, font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(theme.muted), border: .Some(theme.border), border_w: 1.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
+    let off = v.style(base)
+    let lit = v.style(ui.Style { color: .Some(theme.text), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), border: .Some(theme.muted), ..base })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let asked = files.lens.asked
+    let open_top = asked.under == std.u64.MAX
+    v.row("file chips", ui.Box { h: .Fixed { pt: FILTERS_H }, gap: 6.0, align: .Center, style: clipped }) { mut v =>
+        chip(mut v, "any", "Any size", if asked.over == 0 && open_top { lit } else { off }, Msg.OnlySize { word: "" })
+        chip(mut v, "100mb", "100 MB+", if asked.over == SIZE_100_MB && open_top { lit } else { off }, Msg.OnlySize { word: ">100mb" })
+        chip(mut v, "1gb", "1 GB+", if asked.over == SIZE_1_GB && open_top { lit } else { off }, Msg.OnlySize { word: ">1gb" })
+        v.spacer("between", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        chip(mut v, "all", "All", if files.lens.kind is .All { lit } else { off }, Msg.OnlyKind { kind: .All })
+        chip(mut v, "files", "Files", if files.lens.kind is .Files { lit } else { off }, Msg.OnlyKind { kind: .Files })
+        chip(mut v, "folders", "Folders", if files.lens.kind is .Folders { lit } else { off }, Msg.OnlyKind { kind: .Folders })
+        v.space()
+        if files.behind_button > 0 && !files.busy() {
+            chip(mut v, "held", "Read other apps' data: ${blood_search.files.count_text(files.behind_button)} folders, macOS may ask for each", off, Msg.ReadHeld)
+        }
+    }
+}
+
+/// The headings. A click sorts by that column, a second click turns the
+/// order round.
+fn draw_headings(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let quiet = v.style(ui.Style { radius: 5.0, color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    let sorted = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    v.row("headings", ui.Box { h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+        heading(state, mut v, "Name", .Name, .Fill, quiet, sorted)
+        heading(state, mut v, "Size", .Size, .Fixed { pt: SIZE_W }, quiet, sorted)
+        heading(state, mut v, "Items", .Items, .Fixed { pt: ITEMS_W }, quiet, sorted)
+        heading(state, mut v, "Changed", .Changed, .Fixed { pt: CHANGED_W }, quiet, sorted)
+    }
+}
+
+fn heading(state: State, mut v: ui.View<Msg>, label: str, column: blood_search.files.Column, w: ui.Sizing, quiet: ui.StyleId, sorted: ui.StyleId) {
+    let lens = state.files.lens
+    let mine = lens.column == column
+    let style = if mine { sorted } else { quiet }
+    let justify: ui.Justify = if column is .Name { .Start } else { .End }
+    v.row(label, ui.Box { w, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify, style }) { mut v =>
+        v.on_click(Msg.SortBy { column })
+        v.text("label", heading_text(label, mine, lens.flipped), style)
+    }
+}
+
+/// "Size ▾" for the column that sorts, with the mark turned when the
+/// order is.
+pub fn heading_text(label: str, mine: bool, flipped: bool) -> str {
+    if !mine { return label.clone() }
+    if flipped { "$label ▴" } else { "$label ▾" }
+}
+
+/// The rows. Only the ones on screen are declared.
+fn draw_file_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let files = state.files
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let strong = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let tag = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let row = ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
+    let resting = v.style(row)
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let at = files.list.shown()
+    if files.lens.rows.is_empty() {
+        v.col("no rows", ui.Box { h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.text("why", empty_text(files), muted)
+        }
+        return
+    }
+    v.list("files", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let entry = files.lens.rows[i]
+            let is_dir = files.tree.is_dir(entry)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: FILE_ROW_H }, pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: if i == files.selected { chosen } else { resting } }) { mut v =>
+                v.on_click(Msg.Pick { row: i })
+                // Text wraps when it runs out of room, so the name's line
+                // gets more room than it needs and its cell clips it.
+                v.row("name", ui.Box { h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, style: clipped }) { mut v =>
+                    v.row("line", ui.Box { w: .Fixed { pt: LINE_W }, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("name", shown_name(files.tree, entry), if is_dir { strong } else { plain })
+                        let note = tag_of(files.tree, entry)
+                        if !note.is_empty() { v.text("tag", note, tag) }
+                        let place = files.lens.where_is(files.tree, entry)
+                        if !place.is_empty() { v.text("where", place, muted) }
+                    }
+                }
+                cell(mut v, "size", size_cell(files.tree, entry), SIZE_W, plain)
+                cell(mut v, "items", if is_dir { blood_search.files.count_text(files.tree.entries[entry.to_u64()].items.to_u64()) } else { "" }, ITEMS_W, muted)
+                cell(mut v, "changed", changed_cell(files, entry), CHANGED_W, muted)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// One cell of a row with its text at the right edge.
+fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify: .End }) { mut v =>
+        v.text("text", text, style)
+    }
+}
+
+/// A folder's name ends in "/", so folders and files tell apart at a glance.
+pub fn shown_name(tree: blood_search.files.Tree, entry: u32) -> str {
+    let name = tree.name(entry)
+    if tree.is_dir(entry) { "$name/" } else { name }
+}
+
+/// A word after the name for the things that are not plainly counted.
+pub fn tag_of(tree: blood_search.files.Tree, entry: u32) -> str {
+    if tree.has(entry, blood_search.files.CLOUD) { return "in iCloud" }
+    if tree.has(entry, blood_search.files.UNREAD) { return "not read" }
+    if tree.has(entry, blood_search.files.HELD) { return "waits for your OK" }
+    if tree.has(entry, blood_search.files.PENDING) { return "reading…" }
+    if tree.has(entry, blood_search.files.AWAY) { return "another disk" }
+    if tree.has(entry, blood_search.files.SHARED) { return "shared" }
+    if tree.has(entry, blood_search.files.LINK) { return "link" }
+    ""
+}
+
+/// The size column: the space on disk, "at least" when something inside
+/// was not read, and the length too when it tells a different story.
+pub fn size_cell(tree: blood_search.files.Tree, entry: u32) -> str {
+    let it = tree.entries[entry.to_u64()]
+    let things = if tree.is_dir(entry) { it.items.to_u64() } else { 1 }
+    let out = if tree.at_least(entry) && tree.is_dir(entry) { "at least " } else { "" }
+    out.push(blood_search.files.size_text(it.disk))
+    if blood_search.files.differs(it.disk, it.len, things) { out.push(" · ${blood_search.files.size_text(it.len)} long") }
+    out
+}
+
+/// "2026-12-30" on my clock for when the thing last changed.
+pub fn changed_cell(files: Files, entry: u32) -> str {
+    let when = files.tree.entries[entry.to_u64()].mtime.to_i64()
+    if when == 0 { return "" }
+    date_of(std.i64.div_floor(when + files.zone_s, 86400))
+}
+
+/// What the list says when it has no rows.
+pub fn empty_text(files: Files) -> str {
+    if files.lens.asked.deep() || !(files.lens.kind is .All) { return "Nothing matches." }
+    let here = files.lens.here
+    if files.tree.has(here, blood_search.files.PENDING) { return "Reading…" }
+    if files.tree.has(here, blood_search.files.UNREAD) { return "macOS did not let this folder be read." }
+    if files.tree.has(here, blood_search.files.HELD) { return "This folder waits for your OK." }
+    if files.tree.has(here, blood_search.files.CLOUD) { return "This folder is kept in iCloud. Listing it would download it, so it is not opened." }
+    if files.tree.has(here, blood_search.files.AWAY) { return "This folder is on another disk." }
+    "Nothing in here."
+}
+
+fn draw_files_footer(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let loud = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.row("footer", ui.Box { h: .Fixed { pt: FOOTER_H }, gap: 12.0, align: .Center, style: clipped }) { mut v =>
+        v.text("numbers", files_footer(state.files), muted)
+        v.space()
+        let said = files_notice(state)
+        if said.is_empty() {
+            v.text("why", files_hint(state.files), muted)
+        } else {
+            v.text("notice", said, loud)
+        }
+    }
+}
+
+/// The left of the footer: how many things, how much, how long it took,
+/// and how many folders were not read.
+pub fn files_footer(files: Files) -> str {
+    let tree = files.tree
+    let total = "${if tree.at_least(0) { "at least " } else { "" }}${blood_search.files.size_text(tree.entries[0].disk)}"
+    let items = "${blood_search.files.count_text(tree.entries[0].items.to_u64())} items"
+    if files.step is .Home && !files.renewing {
+        return "Reading… $items · $total so far"
+    }
+    let out = ""
+    if files.lens.asked.deep() {
+        let shown = files.lens.rows.len()
+        if files.lens.found > shown {
+            out.push("first ${blood_search.files.count_text(shown)} of ${blood_search.files.count_text(files.lens.found)} matches · ")
+        } else {
+            out.push("${blood_search.files.count_text(shown)} ${if shown == 1 { "match" } else { "matches" }} · ")
+        }
+    }
+    out.push("$items · $total · read in ${seconds(files.home_ns)} s")
+    if files.asked_ns > 0 { out.push(" + ${seconds(files.asked_ns)} s for the folders macOS asks about") }
+    if tree.refused > 0 { out.push(" · ${blood_search.files.count_text(tree.refused)} ${if tree.refused == 1 { "folder" } else { "folders" }} not read") }
+    if files.renewing { out.push(" · reading again…") }
+    out
+}
+
+/// The right of the footer when something needs saying.
+pub fn files_notice(state: State) -> str {
+    let files = state.files
+    if !files.lens.asked.problem.is_empty() { return files.lens.asked.problem.clone() }
+    if !state.notice.is_empty() { return state.notice.clone() }
+    if files.step is .Asking { return "Waiting for your OK: ${files.asking.label}" }
+    if files.stale && !files.busy() { return "Changes were missed: Cmd+R reads again" }
+    if !files.watching { return "Changes are not followed: Cmd+R reads again" }
+    ""
+}
+
+/// The right of the footer otherwise: the one line about Full Disk Access
+/// when folders were not read, else the keys.
+pub fn files_hint(files: Files) -> str {
+    if files.tree.refused > 0 && !files.busy() {
+        return "Folders not read need Full Disk Access: System Settings › Privacy & Security"
+    }
+    "Return opens · Cmd+Up goes up · Cmd+Return shows in Finder · Cmd+C copies the path"
+}
+
+/// How long after `then` it is at `now`, and 0 when the clock says before.
+fn since(now_ns: u64, then_ns: u64) -> u64 {
+    if now_ns > then_ns { now_ns - then_ns } else { 0 }
+}
+
+/// Nanoseconds as seconds with one decimal: 12940000000 is "12.9".
+pub fn seconds(ns: u64) -> str {
+    let tenths = ns / 100000000
+    "${tenths / 10}.${tenths % 10}"
+}
