@@ -13,13 +13,8 @@ const HISTORY: str = r#"{"display":"write a parser in zig","timestamp":179850000
 struct Fake { state: State, scene: ui.Scene<Msg>, shell: ui.FakeShell }
 
 fn Fake.open(sessions: [str]) -> Fake {
-    let part = Part { sessions: ["s-1"] }
-    for text in sessions { keep_lines("$text\n", 0, mut part) }
-    let history = Part { source: .History }
-    keep_history("$HISTORY\n", Set.new(), mut history)
     let state = State.new("/made-up")
-    provide { std.sys.Clock.Fixed } { state.corpus = merge([part, history], true) }
-    state.corpus.files = 1
+    state.corpus = corpus_of(sessions)
     let fake = Fake { state, scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
     fake.frame()
     fake.send(.Started)
@@ -27,6 +22,27 @@ fn Fake.open(sessions: [str]) -> Fake {
     fake.send(.Loaded { took_ns: 1500000 })
     fake.frame()
     fake
+}
+
+/// What reading these made-up sessions gives, with the made-up history prompt.
+fn corpus_of(sessions: [str]) -> Corpus {
+    let part = Part { sessions: ["s-1"] }
+    for text in sessions { keep_lines("$text\n", 0, mut part) }
+    let history = Part { source: .History }
+    keep_history("$HISTORY\n", Set.new(), mut history)
+    let corpus = Corpus {}
+    provide { std.sys.Clock.Fixed } { corpus = merge([part, history], true) }
+    corpus.files = 1
+    corpus
+}
+
+/// New sessions arrive while the window is open: what the main loop does
+/// when a look finds something.
+fn Fake.arrive(mut fake: Fake, sessions: [str]) {
+    let anchor = fake.state.anchor()
+    fake.state.corpus = corpus_of(sessions)
+    fake.send(.Refreshed { anchor })
+    fake.frame()
 }
 
 /// Draws one frame, as the window does after each turn.
@@ -143,8 +159,8 @@ test "Down and Up move the selection past the visible rows and keep the cursor i
     assert fake.state.selected == 20
     assert fake.state.query == "parser"
     assert fake.scene.focused() == box_id()
-    // 10 rows fit in the 492 pt list, so row 20 had to scroll into view.
-    assert fake.state.list.offset() == ui.engine.units(21.0 * ROW_H - 492.0)
+    // 10 rows fit in the 462 pt list, so row 20 had to scroll into view.
+    assert fake.state.list.offset() == ui.engine.units(21.0 * ROW_H - 462.0)
     assert fake.shows(panes().child("results").index(20))
     assert !fake.shows(panes().child("results").index(0))
     for _ in 0..25 { fake.input(key(.Up)) }
@@ -152,7 +168,7 @@ test "Down and Up move the selection past the visible rows and keep the cursor i
     assert fake.state.list.offset() == 0
     for _ in 0..100 { fake.input(key(.Down)) }
     assert fake.state.selected == 40
-    // A page is the rows that fit, less one: 9 in the 492 pt list.
+    // A page is the rows that fit, less one: 9 in the 462 pt list.
     fake.input(key(.PageUp))
     assert fake.state.selected == 31
 }
@@ -164,17 +180,17 @@ test "the wheel scrolls the results and leaves the selection alone" {
     assert fake.state.list.offset() == ui.engine.units(120.0)
     assert fake.state.selected == 0
     fake.input(.Wheel { x: 200.0, y: 300.0, dy: 100000.0 })
-    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 492.0)
+    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 462.0)
     // Over the preview the wheel belongs to the preview, not the list.
     fake.input(.Wheel { x: 800.0, y: 300.0, dy: -500.0 })
-    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 492.0)
+    assert fake.state.list.offset() == ui.engine.units(41.0 * ROW_H - 462.0)
 }
 
 test "the preview shows the whole selected message" {
     let fake = Fake.open([MINE, TWO_BLOCKS])
     fake.type_text("yaml")
     let message = fake.state.hits[0].message
-    let pane = panes().child("message $message")
+    let pane = panes().child(pane_key(fake.state, fake.state.corpus.messages[message.to_u64()]))
     assert fake.shows(pane.child("piece 0")) && fake.shows(pane.child("piece 1"))
     assert !fake.shows(pane.child("piece 2"))
     fake.type_text("zzz")
@@ -233,9 +249,9 @@ test "Escape clears the box, then closes the window" {
 test "a click picks a row and the cursor goes back to the box" {
     let fake = Fake.open(many(10))
     fake.type_text("parser")
-    // Row 3 starts 152 pt down (padding, box, chart, gaps) plus three rows.
-    fake.input(.Down { x: 100.0, y: 152.0 + 3.5 * ROW_H })
-    fake.input(.Up { x: 100.0, y: 152.0 + 3.5 * ROW_H })
+    // Row 3 starts 182 pt down (padding, box, filters, chart, gaps) plus three rows.
+    fake.input(.Down { x: 100.0, y: 182.0 + 3.5 * ROW_H })
+    fake.input(.Up { x: 100.0, y: 182.0 + 3.5 * ROW_H })
     assert fake.state.selected == 3
     fake.frame()
     assert fake.scene.focused() == box_id()
@@ -249,28 +265,111 @@ test "a shorter window keeps the selected row in view" {
     for _ in 0..12 { fake.input(key(.Down)) }
     fake.send(.Resized { height: 300.0 })
     fake.frame()
-    assert fake.state.view_h == 112.0
-    assert fake.state.list.offset() == ui.engine.units(13.0 * ROW_H - 112.0)
+    assert fake.state.view_h == 82.0
+    assert fake.state.list.offset() == ui.engine.units(13.0 * ROW_H - 82.0)
 }
 
 test "everything starts below the Mac's title bar" {
     let fake = Fake.open(many(40))
     fake.type_text("parser")
-    assert fake.state.view_h == 492.0
+    assert fake.state.view_h == 462.0
     fake.send(.Titlebar { top: 28.0 })
     fake.frame()
     assert top_pad(fake.state) == 32.0
-    assert fake.state.view_h == 472.0
+    assert fake.state.view_h == 442.0
     // A click where the box used to be, under the title bar, types nowhere
     // new: the box is 20 pt lower, and so are the rows.
-    fake.input(.Down { x: 100.0, y: 20.0 + 152.0 + 3.5 * ROW_H })
-    fake.input(.Up { x: 100.0, y: 20.0 + 152.0 + 3.5 * ROW_H })
+    fake.input(.Down { x: 100.0, y: 20.0 + 182.0 + 3.5 * ROW_H })
+    fake.input(.Up { x: 100.0, y: 20.0 + 182.0 + 3.5 * ROW_H })
     assert fake.state.selected == 3
     // Full screen has no title bar: the room comes back.
     fake.send(.Titlebar { top: 0.0 })
-    assert fake.state.view_h == 492.0
+    assert fake.state.view_h == 462.0
     // A resize keeps the title bar in the sum.
     fake.send(.Titlebar { top: 28.0 })
     fake.send(.Resized { height: 500.0 })
-    assert fake.state.view_h == 500.0 - 188.0 - 20.0
+    assert fake.state.view_h == 500.0 - 218.0 - 20.0
+}
+
+/// One more made-up prompt, newer than everything in `many`.
+fn newer(i: u64, text: str) -> str {
+    "{\"type\":\"user\",\"uuid\":\"n-$i\",\"timestamp\":\"2026-12-30T13:0$i:00.000Z\",\"cwd\":\"/tmp/demo\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}"
+}
+
+test "Look asks the main loop for a look only once the sessions are read" {
+    let state = State.new("/made-up")
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    on(mut state, .Look, mut cmds)
+    assert !state.look
+    let fake = Fake.open(many(3))
+    fake.send(.Look)
+    assert fake.state.look
+}
+
+test "new sessions arrive and the selection, the scroll and the typing stay put" {
+    let fake = Fake.open(many(40))
+    fake.type_text("parser")
+    for _ in 0..15 { fake.input(key(.Down)) }
+    fake.input(.Wheel { x: 200.0, y: 400.0, dy: 20.0 })
+    let was = meta_of(fake.state, 15)
+    let offset = fake.state.list.offset()
+    let sessions = many(40)
+    sessions.push(newer(1, "a new parser question"))
+    sessions.push(newer(2, "nothing to find here"))
+    sessions.push(newer(3, "the parser again"))
+    fake.arrive(sessions)
+    // Two of the three new messages match, and both are newer: the selected
+    // result is two rows further down the list, and so is the scroll.
+    assert fake.state.hits.len() == 43
+    assert fake.state.selected == 17
+    assert meta_of(fake.state, 17) == was
+    assert fake.state.list.offset() == offset + 2 * ui.engine.units(ROW_H)
+    assert fake.state.query == "parser"
+    assert fake.scene.focused() == box_id()
+    fake.type_text("s")
+    assert fake.state.query == "parsers"
+}
+
+test "new sessions arrive with the first result selected and it stays selected" {
+    let fake = Fake.open(many(5))
+    fake.type_text("parser")
+    let was = meta_of(fake.state, 0)
+    let sessions = many(5)
+    sessions.push(newer(1, "a new parser question"))
+    fake.arrive(sessions)
+    assert fake.state.selected == 1 && meta_of(fake.state, 1) == was
+    // The list was at the top and had room: the new row shows above.
+    assert fake.state.list.offset() == 0
+}
+
+test "the selected session goes away and the selection stays in the list" {
+    let fake = Fake.open(many(5))
+    fake.type_text("parser")
+    for _ in 0..5 { fake.input(key(.Down)) }
+    assert fake.state.selected == 5
+    fake.arrive(many(2))
+    assert fake.state.hits.len() == 3 && fake.state.selected == 2
+}
+
+test "new sessions arrive with an empty box and the chart counts them" {
+    let fake = Fake.open(many(5))
+    assert fake.state.chart.totals[0] == 5
+    let sessions = many(5)
+    sessions.push(newer(1, "one more"))
+    fake.arrive(sessions)
+    assert fake.state.chart.totals[0] == 6
+    assert fake.state.hits.is_empty() && fake.state.query == ""
+}
+
+test "the preview pane keeps its name when new sessions arrive" {
+    let fake = Fake.open(many(5))
+    fake.type_text("parser")
+    fake.input(key(.Down))
+    let before = pane_key(fake.state, fake.state.corpus.messages[fake.state.hits[1].message.to_u64()])
+    let sessions = many(5)
+    sessions.push(newer(1, "a new parser question"))
+    fake.arrive(sessions)
+    let after = pane_key(fake.state, fake.state.corpus.messages[fake.state.hits[fake.state.selected].message.to_u64()])
+    assert before == after
+    assert fake.shows(panes().child(after))
 }
