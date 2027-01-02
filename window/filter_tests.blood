@@ -1,0 +1,194 @@
+namespace claude_search.window
+
+// Filters: words in the box such as `by:me`, and the chips that write them.
+// Every session here is made up. `Fake`, `week` and `said` are from the
+// other test files.
+
+/// Dec 30, 2026 as a day counted from 1970.
+const DEC_30: i64 = 20817
+
+test "the box is split into words and filters" {
+    let asked = read_query("Parser by:me repo:Shop since:2026-12-30 JSON")
+    assert asked.words == ["parser", "json"]
+    assert asked.filter == Filter { who: .Some(.Me), repo: "shop", since: .Some(DEC_30) }
+    assert asked.problem == ""
+    assert read_query("by:claude").filter.who == .Some(.Claude)
+    assert !read_query("parser").filter.any()
+    assert read_query("by:me").filter.any()
+}
+
+test "a filter that cannot be read says what it wants and filters nothing" {
+    let half = read_query("parser since:2026-1")
+    assert half.problem == "since: wants a date like 2026-12-31"
+    assert half.filter.since is .None && half.words == ["parser"]
+    assert read_query("by:him").problem == "by: wants me or claude"
+    // `repo:` with nothing after it is every repo.
+    assert !read_query("repo:").filter.any()
+}
+
+test "a chip's word goes in front, replaces its kind, and comes out again" {
+    assert toggled("parser json", "by:", "me") == "by:me parser json"
+    assert toggled("by:me parser json", "by:", "me") == "parser json"
+    assert toggled("by:me parser", "by:", "claude") == "by:claude parser"
+    assert toggled("parser BY:ME", "by:", "me") == "parser"
+    assert toggled("by:me parser", "repo:", "shop") == "repo:shop by:me parser"
+    // With no words the space keeps the next key out of the filter.
+    assert toggled("", "by:", "me") == "by:me "
+    assert without_filters("repo:shop by:me parser since:2026-12-30 json") == "parser json"
+    assert without_filters("by:me ") == ""
+    assert repo_word("Other Repo") == "other" && repo_word("demo-shop") == "demo-shop"
+}
+
+test "by:me and by:claude keep one speaker" {
+    let sessions = week()
+    sessions.push("{\"type\":\"assistant\",\"uuid\":\"r1\",\"timestamp\":\"2026-12-30T12:30:00.000Z\",\"cwd\":\"/tmp/apple\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The parser is fixed.\"}]}}")
+    let fake = Fake.open(sessions)
+    fake.type_text("parser")
+    assert fake.state.hits.len() == 11
+    fake.type_text(" by:claude")
+    assert fake.state.hits.len() == 1 && meta_of(fake.state, 0).ends_with("apple  claude")
+    fake.send(.Typed { text: "parser by:me" })
+    assert fake.state.hits.len() == 10
+    assert footer(fake.state).starts_with("10 matches")
+}
+
+test "repo: keeps repos with that in their name, and the chart follows" {
+    let fake = Fake.open(week())
+    fake.type_text("parser repo:BERRY")
+    assert fake.state.hits.len() == 1
+    assert fake.state.chart.totals == [0, 1, 0, 0, 0]
+    assert chart_note(fake.state) == "matches per day · tallest bar 1"
+    fake.send(.Typed { text: "parser repo:e" })
+    // apple, berry, cherry, date and elder have an e; fig and old do not.
+    assert fake.state.hits.len() == 8
+}
+
+test "since: keeps that day and later, by my clock" {
+    let fake = Fake.open(week())
+    fake.type_text("parser since:2026-12-30")
+    assert fake.state.hits.len() == 4
+    assert [fake.state.chart.total(bar) for bar in 0..3] == [0, 0, 4]
+    fake.send(.Typed { text: "parser since:2026-12-29" })
+    assert fake.state.hits.len() == 7
+    fake.send(.Typed { text: "parser since:2027-01-01" })
+    assert fake.state.hits.is_empty()
+}
+
+test "filters with no words list every message they let through" {
+    let fake = Fake.open(week())
+    fake.type_text("repo:apple")
+    assert fake.state.hits.len() == 4 && fake.state.words.is_empty()
+    assert fake.shows(results().index(0))
+    // No word to colour: the row shows the start of the message.
+    let row = cut_of(fake.state, 0)
+    assert row.before == "lexer three" && row.word == "" && row.after == ""
+    assert footer(fake.state).starts_with("4 messages")
+    assert chart_note(fake.state) == "messages per day · tallest bar 2"
+    assert fake.state.chart.totals == [4, 0, 0, 0, 0]
+    // Return and the chart work on these rows as on any others.
+    fake.input(.Down { x: bar_x(fake, 0), y: BAR_Y })
+    fake.input(.Up { x: bar_x(fake, 0), y: BAR_Y })
+    assert fake.state.selected == 3
+    fake.input(key(.Enter))
+    assert fake.state.copy.starts_with("cd /tmp/apple && claude --resume ")
+}
+
+test "a bad filter shows in the footer and the rest of the box still searches" {
+    let fake = Fake.open(week())
+    fake.type_text("parser since:soon")
+    assert fake.state.problem == "since: wants a date like 2026-12-31"
+    assert fake.state.hits.len() == 10
+    fake.send(.Typed { text: "parser since:2026-12-30" })
+    assert fake.state.problem == ""
+}
+
+/// Halfway down the chips: padding, box, gap, half a chip.
+const CHIP_Y: f32 = 65.0
+
+test "a click on Only me filters, keeps the cursor in the box, and a second click undoes it" {
+    let fake = Fake.open(week())
+    fake.type_text("parser")
+    fake.input(.Down { x: 30.0, y: CHIP_Y })
+    fake.input(.Up { x: 30.0, y: CHIP_Y })
+    assert fake.state.query == "by:me parser"
+    assert fake.state.filter.who == .Some(.Me)
+    fake.frame()
+    assert fake.scene.focused() == box_id()
+    // Typing goes on at the end of the words.
+    fake.type_text("s")
+    assert fake.state.query == "by:me parsers"
+    fake.input(.Down { x: 30.0, y: CHIP_Y })
+    fake.input(.Up { x: 30.0, y: CHIP_Y })
+    assert fake.state.query == "parsers" && !fake.state.filter.any()
+}
+
+test "a click on a chip with an empty box leaves room to type" {
+    let fake = Fake.open(week())
+    fake.input(.Down { x: 30.0, y: CHIP_Y })
+    fake.input(.Up { x: 30.0, y: CHIP_Y })
+    assert fake.state.query == "by:me "
+    fake.frame()
+    fake.type_text("lexer")
+    assert fake.state.query == "by:me lexer"
+    assert fake.state.hits.len() == 4
+}
+
+test "a click on a repo in the legend filters to it" {
+    let fake = Fake.open(week())
+    fake.type_text("parser")
+    // The legend line: padding, box, chips, gaps, half a line. apple is first.
+    fake.input(.Down { x: 40.0, y: 92.0 })
+    fake.input(.Up { x: 40.0, y: 92.0 })
+    assert fake.state.query == "repo:apple parser"
+    assert fake.state.hits.len() == 3
+    fake.input(.Down { x: 40.0, y: 92.0 })
+    fake.input(.Up { x: 40.0, y: 92.0 })
+    assert fake.state.query == "parser"
+}
+
+fn filters() -> ui.Id { ui.key("root").child("filters") }
+
+test "the date chips count back from today, and Clear filters shows when there is something to clear" {
+    let fake = Fake.open(week())
+    // No date chips until the main loop has said what day it is.
+    assert !fake.shows(filters().child("since 7"))
+    assert !fake.shows(filters().child("clear"))
+    fake.send(.Today { day: DEC_30 })
+    fake.frame()
+    assert fake.shows(filters().child("since 7")) && fake.shows(filters().child("since 30"))
+    assert date_of(DEC_30 - 6) == "2026-12-24"
+    fake.send(.Toggle { prefix: "since:", value: date_of(DEC_30 - 6) })
+    fake.frame()
+    assert fake.state.query == "since:2026-12-24 "
+    assert fake.state.filter.since == .Some(DEC_30 - 6)
+    assert fake.state.hits.len() == 14
+    assert fake.shows(filters().child("clear"))
+    // Clear filters is at the right end of the line.
+    fake.type_text("parser")
+    fake.input(.Down { x: 1070.0, y: CHIP_Y })
+    fake.input(.Up { x: 1070.0, y: CHIP_Y })
+    assert fake.state.query == "parser" && !fake.state.filter.any()
+    fake.frame()
+    assert !fake.shows(filters().child("clear"))
+}
+
+test "Escape clears the filters with the rest of the box" {
+    let fake = Fake.open(week())
+    fake.type_text("by:me repo:apple parser")
+    assert fake.state.filter.any()
+    fake.input(key(.Escape))
+    assert fake.state.query == "" && !fake.state.filter.any() && fake.state.hits.is_empty()
+    assert fake.state.chart.everything && fake.state.chart.tallest == 6
+}
+
+test "new sessions arrive and the filters still hold" {
+    let fake = Fake.open(week())
+    fake.type_text("by:me repo:apple parser")
+    assert fake.state.hits.len() == 3
+    let sessions = week()
+    sessions.push(said("z1", "2026-12-30", "apple", "parser again"))
+    sessions.push(said("z2", "2026-12-30", "berry", "parser again"))
+    fake.arrive(sessions)
+    assert fake.state.hits.len() == 4
+    assert fake.state.query == "by:me repo:apple parser"
+}

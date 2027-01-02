@@ -49,6 +49,19 @@ fn frames(home: str, times: u64)
     let wheel = Spread {}
     for _ in 0..200 { wheel.add(step(mut runner, mut state, .Wheel { dy: 37.0 })) }
     say("  files x$times, 200 wheel steps: ${wheel.show()}")
+    // Filters: typed, and with no words at all.
+    let filters = Spread {}
+    for text in ["by:me", "by:me e", "by:claude the", "since:2026-12-01 e", "repo:a e", "repo:a by:me since:2026-12-01", "e"] {
+        filters.add(step(mut runner, mut state, .Typed { text: text.clone() }))
+    }
+    say("  files x$times, 7 searches with filters, key to drawn frame: ${filters.show()}")
+    // New sessions arriving: the same corpus again, as a refresh.
+    let refreshes = Spread {}
+    for _ in 0..20 {
+        let anchor = state.anchor()
+        refreshes.add(step(mut runner, mut state, .Refreshed { anchor }))
+    }
+    say("  files x$times, 20 refreshes with ${state.hits.len()} results showing: ${refreshes.show()}")
     // The pointer along the chart and back, with results showing.
     let hover = Spread {}
     let bars = state.chart.bars.to_i64()
@@ -107,6 +120,22 @@ fn measure(home: str, times: u64, check: bool)
     let corpus = claude_search.window.load(home, times)
     let load_ns = std.perf.now_ns() - started
     say("files x$times: read in ${claude_search.window.millis(load_ns)} ms: ${corpus.files} files, ${claude_search.megabytes(corpus.bytes)} MB on disk, ${corpus.messages.len()} messages, ${corpus.pieces.len()} pieces, ${claude_search.megabytes(corpus.text.len())} MB of text kept, ${corpus.bad_lines} bad lines, ${corpus.unread_files} unread")
+    if check {
+        // What the window does every two seconds: look, and find nothing new.
+        let library = claude_search.window.Library.new(home)
+        let _ = library.refresh()
+        let looks = Spread {}
+        let changed: u64 = 0
+        for _ in 0..50 {
+            let t0 = std.perf.now_ns()
+            if library.refresh() { changed += 1 }
+            looks.add(std.perf.now_ns() - t0)
+        }
+        say("  50 looks for new sessions ($changed found something): ${looks.show()}")
+        let t0 = std.perf.now_ns()
+        let again = library.corpus()
+        say("  putting ${again.messages.len()} messages back in order after a look finds something: ${claude_search.window.millis(std.perf.now_ns() - t0)} ms")
+    }
     let found: Vec<claude_search.window.Match> = []
     let worst: u64 = 0
     for q in 0..QUERIES.len() {
@@ -115,7 +144,7 @@ fn measure(home: str, times: u64, check: bool)
         let slowest: u64 = 0
         for _ in 0..9 {
             let t0 = std.perf.now_ns()
-            corpus.search(words, mut found)
+            corpus.search(words, claude_search.window.Filter {}, mut found)
             let took = std.perf.now_ns() - t0
             best = std.num.min(best, took)
             slowest = std.num.max(slowest, took)

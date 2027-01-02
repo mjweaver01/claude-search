@@ -9,6 +9,9 @@ There are two programs in one workspace. The Terminal tool is the package at the
 - [The title bar](#the-title-bar)
 - [The chart](#the-chart)
 - [Text in memory](#text-in-memory)
+- [New sessions by themselves](#new-sessions-by-themselves)
+- [Filters](#filters)
+- [Memory](#memory)
 - [Testing without a screen](#testing-without-a-screen)
 - [Timings](#timings)
 
@@ -60,9 +63,9 @@ Everything is in `window/`. Read in this order.
 1. **`main.blood`, top to `main`**: `Msg`, `State`, and the loop. This is the whole design.
 2. **`main.blood`, `on`**: what each message does to the state.
 3. **`main.blood`, `draw_window` down to `draw_footer`**: what the state looks like on screen.
-4. **`corpus.blood`**: `load` reads the sessions into memory, `Corpus.search` searches them.
+4. **`corpus.blood`**: `Library` reads the sessions into memory and keeps up with them, `Corpus.search` searches them.
 5. **`chart.blood`**: the numbers behind the chart. Short, and plain Blood with no `ui` in it.
-6. **`main_tests.blood`** and **`chart_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
+6. **`main_tests.blood`**, **`chart_tests.blood`** and **`filter_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
 7. **`bench.blood`** and **`shots.blood`**: timing on your real sessions, and pictures over made-up ones.
 
 ### Blood ideas in the window
@@ -81,7 +84,9 @@ Everything is in `window/`. Read in this order.
 while open {
     if state.reload {
         state.reload = false
-        state.corpus = load(state.claude_dir, 1)
+        library = Library.new(state.claude_dir)
+        let _ = library.refresh()
+        state.corpus = library.corpus()
         let _ = runner.send(mut state, .Main, .Loaded { took_ns: ... }, on)
     }
     copy_out(mut runner, mut state)
@@ -110,7 +115,7 @@ Read `window/chart.blood` for the numbers, then `draw_chart` in `window/main.blo
 **Counting is separate from drawing.** `Chart` is a struct of plain numbers. Two functions fill it:
 
 - `Chart.over(corpus)` runs once after the sessions are read. It picks the four repos with the most messages, gives each a colour, and sets the time axis: the oldest day, and how long a bar is. A bar is a day until there would be more than 92 bars, then a week, and so on.
-- `chart.count(corpus, hits, everything)` runs on each key, inside `search`. It is one loop over the results that adds 1 to `counts[bar * SERIES + series]`.
+- `chart.count(corpus, hits, what)` runs on each key, inside `search`. It is one loop over the results that adds 1 to `counts[bar * SERIES + series]`.
 
 Because the axis and colours are set once, typing never moves a bar sideways or repaints a repo. Only heights change. `draw` cannot count anything: it borrows the state without `mut`.
 
@@ -138,11 +143,75 @@ There is no animation. Bars change height in the same frame as the results, whic
 
 ## Text in memory
 
-The Terminal tool maps every file and scans all of them on each run, which can be hundreds of megabytes. That is right for one search and wrong for one search per key. At start, and on Cmd+R, `load` reads the files in parallel with `std.tasks.par_map_dynamic`, keeps only the text that can match, and closes every file. On one real history that was under 1 MB of text out of about 150 MB on disk: most of a session file is tool output and bookkeeping.
+The Terminal tool maps every file and scans all of them on each run, which can be hundreds of megabytes. That is right for one search and wrong for one search per key. The window reads the files once, keeps only the text that can match, and closes every file. On one real history that was under 1 MB of text out of about 150 MB on disk: most of a session file is tool output and bookkeeping.
 
-`Corpus.text` is one `str` with all the pieces end to end, newest first. `Corpus.search` looks for the longest word with `claude_search.find_word`, finds which piece that place is in, and checks the other words inside that piece. Matches come out already in order, so there is no sort per key.
+Reading is in `window/corpus.blood`, in three layers:
+
+1. **`read_slice_lines`** opens one file, reads one 4 MB slice of it in chunks of 256 KB, and closes it. `std.tasks.par_map_dynamic` runs the slices on a thread pool.
+2. **`LineReader.feed`** cuts the chunks into lines. A line that ends in a later chunk waits in `pending`. Each whole line goes to `keep_line`, which uses the Terminal tool's own `parse_line` and keeps the text in a `Part`.
+3. **`merge`** sorts the messages of all parts newest first, drops the copies a branched session makes, and lays the text end to end in one `str`, `Corpus.text`.
+
+`Corpus.search` looks for the longest word with `claude_search.find_word`, finds which piece that place is in, and checks the other words inside that piece. Matches come out already in order, so there is no sort per key.
 
 A test in `corpus_tests.blood` runs twelve queries through both this and the Terminal tool's `search_in` on the same made-up sessions and expects the same results. `bench.blood` does the same on your real sessions and prints only "same" or "differs".
+
+## New sessions by themselves
+
+Claude Code only ever adds lines to the end of a session file. So the window does not read files again: it reads what was added.
+
+**`Library` remembers what was read.** For each file it keeps a `Known`: the path, the length, the time it was written, and `done`, the place just after the last whole line read. `Library.refresh` lists the session folders and compares:
+
+- A file with the same length and time is skipped. On most looks that is every file, and the look ends having read nothing.
+- A file that grew gets one new slice, from `done` to its new end. That slice is read like any other and its `Part` is added to the rest.
+- A new file is read whole.
+- A file that went away, shrank, or changed without growing cannot be patched. Then everything is read again.
+
+**A half-written last line waits.** Claude Code may be in the middle of writing a line when the window looks. `LineReader` keeps a line only when it has seen its newline. `Part.done` is where the unfinished line starts, so the next look reads that line again from its first byte. Before this, a half line was counted as a bad line and its second half was lost.
+
+**The loop looks, not a timer.** `runner.next` waits for something to happen. `runner.set_idle_wait_ms(1000)` makes it give up waiting after a second, and the loop in `main` then checks whether two seconds have passed:
+
+```blood
+if state.ready && (state.look || std.perf.now_ns() - looked_ns >= LOOK_NS) {
+    looked_ns = std.perf.now_ns()
+    if library.refresh() {
+        let anchor = state.anchor()
+        state.corpus = library.corpus()
+        let _ = runner.send(mut state, .Main, .Refreshed { anchor }, on)
+    }
+}
+```
+
+The first version used `sh.every("look", ...)`, a timer that sends a message. Every message is followed by a draw, so the window drew a frame every two seconds for nothing, and the renderer never let go of its drawing memory. Looking from the loop sends a message only when something changed.
+
+**Nothing on screen jumps.** After a refresh every message has a new number, so "result 15 is selected" no longer means anything. `State.anchor` names the selected result by things that stay the same: its time, its session, and which piece matched. `refresh` in `main.blood` searches again, finds that result in the new list, and moves the scroll position by as many rows as arrived above it. The preview pane's key is built the same way (`pane_key`), so `ui` keeps its scroll position too. The chart keeps its colours through `Chart.keeping`, which hands the old names back in before ranking the rest.
+
+## Filters
+
+**The box is the only place a filter lives.** `read_query` splits the box's text into words to find and a `Filter { who, repo, since }`. There is no second copy of the filters in the state that could disagree with the box.
+
+**A chip is a function and a message.** `chip(mut v, key, label, style, move msg)` declares a small rounded row with `v.on_click(move msg)` in it. A click sends `Msg.Toggle { prefix, value }`. `on` calls `toggled`, a plain function from text to text, which puts `by:me` at the front of the box or takes it out. Then it searches, and the next `draw` lights the chip because `state.filter.who` says so. Blood closures cannot be stored, so this is how a button is made: the thing that outlives the frame is the message.
+
+**Filters go in front.** After the program changes its text, the field leaves the cursor at the end. With filters in front, the end is still where the words are, so typing carries on. With no words, `toggled` leaves a space after the filter for the same reason.
+
+**The search checks filters per piece.** `Corpus.search` asks `passes` before it checks the other words. The repo check is worked out once per search for each folder, in `places_in`, not once per message. With no words at all, `Corpus.browse` lists the first piece of every message that passes.
+
+**Same answers as the Terminal tool.** `corpus_tests.blood` runs six filter combinations times twelve queries through both programs and expects the same results.
+
+## Memory
+
+Measured with `vmmap --summary` on a history of about 150 MB, five seconds and again 25 seconds after start:
+
+| | Before | After |
+|---|---|---|
+| Held once idle | 219–248 MB | 89–92 MB |
+| Peak at start | 400–432 MB | 267–274 MB |
+
+Two things changed.
+
+- **Files are read in 256 KB chunks.** Before, each worker read a whole 4 MB slice, and a slice that ended in a long line kept growing. The allocator kept about 140 MB of those freed buffers. Now no worker holds more than one chunk and one line.
+- **Nothing is drawn while idle.** See the timer above. The `ui` package's renderer holds well over 100 MB of drawing memory while it draws and lets the system take it back when it stops.
+
+What is left is mostly not this program's to trim. A window opened on a folder with no sessions at all peaks at 237 MB and settles at 56 MB: that is `ui` and the system's graphics. Of the roughly 35 MB on top of that, under 2 MB is the text and its index. The rest is memory the allocator keeps for the worker threads after the first read.
 
 ## Testing without a screen
 
@@ -156,20 +225,23 @@ blood run claude_search.window.shots.main -- OUT   # PNGs of each step, made-up 
 
 ## Timings
 
-Measured on an Apple Silicon laptop over a real history of about 25 session files and 150 MB, which keeps roughly 2,600 messages and under 1 MB of text. "×10" lists every file ten times, in memory only, to stand in for a much longer history. The target was 8 ms from a key to the new results.
+Measured on an Apple Silicon laptop over a real history of about 25 session files and 150 MB, which keeps roughly 2,700 messages and under 1 MB of text. "×10" reads every file ten times, in memory only, to stand in for a much longer history. The target was 8 ms from a key to the new results.
 
 | | ×1 | ×10 |
 |---|---|---|
-| Read the sessions at start | 9–17 ms | 54–58 ms |
+| Read the sessions at start | 9–20 ms | 55–68 ms |
+| A look that finds nothing new | 0.3 ms | |
 | One search, slowest of 12 queries | 0.4 ms | 2.4 ms |
-| Key to drawn frame, median | 1.3–1.4 ms | 2.6 ms |
-| Key to drawn frame, slowest of 27 | 7.0 ms and 7.5 ms in two runs | 5.1 ms |
-| Down held for 300 rows, slowest | 4.4 ms | 3.1 ms |
-| Pointer over 200 bars of the chart, slowest | 0.7 ms | 0.5 ms |
-| 60 clicks on bars, slowest | 7.7 ms and 2.5 ms in two runs | 3.8 ms |
-| Preview of the longest message (17 KB), first frame | 3.9 ms | |
+| Key to drawn frame, median | 1.4 ms | 2.5 ms |
+| Key to drawn frame, slowest of 27 | 6.3 ms | 4.3 ms |
+| A search with filters, slowest of 7 | 4.3 ms | 1.5 ms |
+| New sessions arriving, slowest of 20 | 0.5 ms | 1.0 ms |
+| Down held for 300 rows, slowest | 4.7 ms | 4.2 ms |
+| Pointer over 200 bars of the chart, slowest | 0.5 ms | 0.7 ms |
+| 60 clicks on bars, slowest | 2.5 ms | 3.9 ms |
+| Preview of the longest message (17 KB), first frame | 4.2 ms | |
 
-Frames were drawn by the real renderer into memory, not to the screen. One known miss: a made-up message of 370 KB took 21.9 ms to show first and 12.4 ms after.
+Frames were drawn by the real renderer into memory, not to the screen. One known miss, measured before the filters were added: a made-up message of 370 KB took 21.9 ms to show first and 12.4 ms after.
 
 `window/bench.blood` prints these numbers for your own history. It prints numbers only, never any session text:
 

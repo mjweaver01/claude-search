@@ -48,6 +48,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             claude_search.window.clear_titlebar(mut runner, mut state)
             std.sys.Stdio.eprintln("the real window's title bar is ${state.titlebar} pt tall")
         }
+        // Dec 31, 2026, the last day of the made-up sessions.
+        send(mut runner, mut state, .Today { day: 20818 })
         send(mut runner, mut state, .Loaded { took_ns: 17420000 })
         shot(mut runner, mut state, out, "1-open")
         send(mut runner, mut state, .Typed { text: "parser" })
@@ -73,6 +75,14 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         send(mut runner, mut state, .Typed { text: "old prompt" })
         send(mut runner, mut state, .Copy)
         shot(mut runner, mut state, out, "6-history-no-session")
+        send(mut runner, mut state, .Typed { text: "parser" })
+        send(mut runner, mut state, .Toggle { prefix: "by:", value: "me" })
+        send(mut runner, mut state, .Toggle { prefix: "repo:", value: "demo-blog" })
+        shot(mut runner, mut state, out, "6b-filters")
+        send(mut runner, mut state, .Typed { text: "since:2026-12-25 " })
+        shot(mut runner, mut state, out, "6c-filter-and-no-words")
+        send(mut runner, mut state, .Typed { text: "parser since:soon" })
+        shot(mut runner, mut state, out, "6d-bad-filter")
         send(mut runner, mut state, .Typed { text: "zebra" })
         shot(mut runner, mut state, out, "7-nothing")
         send(mut runner, mut state, .Typed { text: "fox" })

@@ -19,9 +19,15 @@ const RESULTS_W: f32 = 460.0
 /// Everything above and below the list: 12 padding, the 34 box, two gaps of
 /// 8, the 16 footer, 12 padding. The list's height is the window's less this:
 /// `LIST_H` when the window opens.
-const CHROME_H: f32 = 188.0
+const CHROME_H: f32 = 218.0
 const FOOTER_H: f32 = 16.0
-const LIST_H: f32 = 492.0
+const LIST_H: f32 = 462.0
+
+/// How often the window looks for new and changed sessions, in nanoseconds.
+const LOOK_NS: u64 = 2000000000
+
+/// The line of filter chips under the search box.
+const FILTERS_H: f32 = 22.0
 
 /// The chart strip: a line of legend, the bars, and a line of dates.
 const CHART_HEAD_H: f32 = 16.0
@@ -78,6 +84,19 @@ pub enum Msg {
     System { dark: bool },
     /// Cmd+D: switch between light and dark by hand.
     FlipTheme,
+    /// Look for new and changed sessions now, without waiting for the
+    /// main loop's next look.
+    Look,
+    /// The main loop read what was new. `anchor` names the result that was
+    /// selected before, so it can be found again.
+    Refreshed { anchor: Anchor },
+    /// The main loop looked up today's date, as a day counted from 1970.
+    Today { day: i64 },
+    /// A click on a filter chip: put `prefix` + `value` in the box, or take
+    /// it out when it is there already.
+    Toggle { prefix: str, value: str },
+    /// A click on "Clear filters".
+    ClearFilters,
     /// The main loop measured how far the Mac's title bar reaches down
     /// into the window. It is 0 in full screen.
     Titlebar { top: f32 },
@@ -103,6 +122,14 @@ pub struct State {
     /// clipboard: read the sessions again, and copy this text if not empty.
     reload: bool = false,
     copy: str = "",
+    /// More work for the main loop: look for new and changed sessions now.
+    /// The loop also looks by itself every two seconds.
+    look: bool = false,
+    /// The filters read out of the box, and what was wrong with them.
+    filter: Filter = Filter {},
+    problem: str = "",
+    /// Today as a day counted from 1970, or 0 before the main loop said.
+    today: i64 = 0,
     /// The numbers for the chart, counted again on each key.
     chart: Chart = Chart {},
     /// The bar under the pointer, or -1.
@@ -146,15 +173,38 @@ pub fn main() -> u8 {
         let open = runner.next(mut state, shell, draw, on)
         if !runner.is_open(.Main) { return 2 }
         let _ = runner.send(mut state, .Main, .Started, on)
+        let library = Library.new(state.claude_dir)
+        // `next` waits for something to happen. Waiting at most a second
+        // lets the loop come round to look for new sessions with no timer
+        // message, so a look that finds nothing draws nothing.
+        runner.set_idle_wait_ms(1000)
+        let looked_ns = std.perf.now_ns()
         while open {
             // `on` cannot read files: it only notes what it wants. The
             // reading happens here, between turns, and comes back as a Msg.
             if state.reload {
                 state.reload = false
+                state.look = false
                 let started = std.perf.now_ns()
-                state.corpus = load(state.claude_dir, 1)
+                library = Library.new(state.claude_dir)
+                let _ = library.refresh()
+                state.corpus = library.corpus()
                 let _ = runner.send(mut state, .Main, .System { dark: system_dark() }, on)
+                let _ = runner.send(mut state, .Main, .Today { day: today() }, on)
                 let _ = runner.send(mut state, .Main, .Loaded { took_ns: std.perf.now_ns() - started }, on)
+            }
+            if state.ready && (state.look || std.perf.now_ns() - looked_ns >= LOOK_NS) {
+                state.look = false
+                looked_ns = std.perf.now_ns()
+                // Most looks find nothing new and end here, having only
+                // listed the folder.
+                if library.refresh() {
+                    let anchor = state.anchor()
+                    state.corpus = library.corpus()
+                    let _ = runner.send(mut state, .Main, .Refreshed { anchor }, on)
+                }
+                let day = today()
+                if day != state.today { let _ = runner.send(mut state, .Main, .Today { day }, on) }
             }
             copy_out(mut runner, mut state)
             clear_titlebar(mut runner, mut state)
@@ -162,6 +212,13 @@ pub fn main() -> u8 {
         }
         0
     }
+}
+
+/// Today on my clock, as a day counted from 1970.
+pub fn today() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let here = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    std.time.days_from_civil(here.date)
 }
 
 /// Asks the window how far the Mac's title bar reaches down into it, and
@@ -237,6 +294,7 @@ pub fn draw_window(state: State, mut v: ui.View<Msg>) {
         v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page_rows(state) })
         v.on_key(.Enter, ui.Mods {}, Msg.Copy)
         v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+        draw_filters(state, theme, mut v)
         draw_chart(state, theme, mut v)
         v.row("panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
             draw_results(state, theme, mut v)
@@ -257,6 +315,48 @@ pub fn ink_of(state: State, series: u64) -> ui.Color {
     ui.Color.from_rgb(if state.dark { INK_DARK[series] } else { INK_LIGHT[series] }, 1.0)
 }
 
+/// The filter chips. A chip holds no state of its own: a click sends
+/// `Toggle`, `on` writes or removes a word such as `by:me` in the box, and
+/// the chip is lit when the filters read back out of the box say so.
+fn draw_filters(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let base = ui.Style { radius: 6.0, font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(theme.muted), border: .Some(theme.border), border_w: 1.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
+    let off = v.style(base)
+    let lit = v.style(ui.Style { color: .Some(theme.text), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), border: .Some(theme.muted), ..base })
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.row("filters", ui.Box { h: .Fixed { pt: FILTERS_H }, gap: 6.0, align: .Center, style: clipped }) { mut v =>
+        chip(mut v, "me", "Only me", if state.filter.who is .Some(.Me) { lit } else { off }, Msg.Toggle { prefix: "by:", value: "me" })
+        chip(mut v, "claude", "Only Claude", if state.filter.who is .Some(.Claude) { lit } else { off }, Msg.Toggle { prefix: "by:", value: "claude" })
+        // The date chips need today's date, which the main loop looks up.
+        if state.today > 0 {
+            for days in SINCE_CHIPS {
+                let from = state.today - days + 1
+                let style = if state.filter.since is .Some(day) && day == from { lit } else { off }
+                chip(mut v, "since $days", "Last $days days", style, Msg.Toggle { prefix: "since:", value: date_of(from) })
+            }
+        }
+        v.space()
+        if state.filter.any() || !state.problem.is_empty() { chip(mut v, "clear", "Clear filters", off, Msg.ClearFilters) }
+    }
+}
+
+/// The date chips: the last 7 days and the last 30, today included.
+const SINCE_CHIPS: [i64; 2] = [7, 30]
+
+/// One chip: a small rounded box with a word in it that sends `msg` when
+/// clicked. Blood has no stored closures, so a chip is a function that
+/// declares its nodes, and the click is a message value.
+fn chip(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: FILTERS_H }, pad: ui.Insets.xy(9.0, 0.0), align: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, style)
+    }
+}
+
+/// "2026-12-31" for a day counted from 1970.
+pub fn date_of(day: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
 /// The chart strip: who the colours are, the bars, and the dates under them.
 ///
 /// Every bar is a column of plain boxes: an empty box that takes the room
@@ -275,11 +375,16 @@ fn draw_chart(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
         tops.push(v.style(ui.Style { bg: .Some(ink), radii: .Some(ui.CornerRadii.new(3.0, 3.0, 1.0, 1.0)) }))
     }
     let clipped = v.style(ui.Style { clip_children: true })
+    let legend = v.style(ui.Style { radius: 4.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    let chosen = v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)) })
     v.col("chart", ui.Box { gap: 2.0 }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed { pt: CHART_HEAD_H }, gap: 12.0, align: .Center, style: clipped }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: CHART_HEAD_H }, gap: 4.0, align: .Center, style: clipped }) { mut v =>
             for series in 0..SERIES {
                 if chart.bars == 0 || (series >= chart.names.len() && chart.totals[series] == 0) { continue }
-                v.row_ix(series, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                let picked = series < chart.names.len() && !state.filter.repo.is_empty() && std.text.ascii_lower_str(chart.name(series)).contains(state.filter.repo)
+                v.row_ix(series, ui.Box { w: .Hug, gap: 5.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: if picked { chosen } else { legend } }) { mut v =>
+                    // A click on a repo's name filters to that repo.
+                    if series < chart.names.len() { v.on_click(Msg.Toggle { prefix: "repo:", value: repo_word(chart.name(series)) }) }
                     v.rect("swatch", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: inks[series] })
                     v.text("name", short(chart.name(series)), plain)
                     v.text("count", "${chart.totals[series]}", muted)
@@ -427,12 +532,12 @@ fn draw_preview(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     let .Some(hit) = state.chosen() else {
         v.col("hint", ui.Box { h: .Fill, gap: 6.0, style: pane }) { mut v =>
             v.text("what", hint(state), plain)
-            v.text("keys", "Up and Down choose a result · Return copies the command to resume it · Cmd+R reads the sessions again · Cmd+D switches light and dark · Esc clears", muted)
+            v.text("keys", "Up and Down choose a result · Return copies the command to resume it · by:me, repo:name and since:2026-12-01 filter · Cmd+D switches light and dark · Esc clears", muted)
         }
         return
     }
     let message = state.corpus.messages[hit.message.to_u64()]
-    v.scroll("message ${hit.message}", ui.Box { h: .Fill, gap: 10.0, style: pane }) { mut v =>
+    v.scroll(pane_key(state, message), ui.Box { h: .Fill, gap: 10.0, style: pane }) { mut v =>
         v.text("meta", meta_of(state, state.selected), muted)
         v.text_box("resume", resume_of(state, hit), .Fill, .Hug, mono)
         for k in 0..message.pieces.to_u64() {
@@ -443,7 +548,14 @@ fn draw_preview(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
 
 fn hint(state: State) -> str {
     if !state.ready { return "Reading sessions…" }
-    if state.words.is_empty() { "Type to search what you and Claude wrote." } else { "Nothing matches." }
+    if state.words.is_empty() && !state.filter.any() { "Type to search what you and Claude wrote." } else { "Nothing matches." }
+}
+
+/// A name for the preview pane that stays the same while the same message
+/// is shown, even when new sessions arrive and every message gets a new
+/// number. `ui` keeps a pane's scroll position by its key.
+pub fn pane_key(state: State, message: Message) -> str {
+    "message ${message.when_ms} ${message.pieces} ${state.corpus.sessions[message.session.to_u64()]}"
 }
 
 /// The command that gets back into the session of `hit`, or why there is none.
@@ -457,7 +569,7 @@ fn draw_footer(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     v.row("footer", ui.Box { h: .Fixed { pt: FOOTER_H }, align: .Center }) { mut v =>
         v.text("numbers", footer(state), muted)
         v.space()
-        v.text("notice", state.notice, loud)
+        v.text("notice", if state.problem.is_empty() { state.notice } else { state.problem }, loud)
     }
 }
 
@@ -467,8 +579,10 @@ pub struct Cut { before: str, word: str, after: str }
 /// The line of context for result `i`, cut around the first word.
 pub fn cut_of(state: State, i: u64) -> Cut {
     let hit = state.hits[i]
-    let size = state.words[0].len()
     let text = state.corpus.piece_text(hit.piece.to_u64())
+    // With filters and no words there is no match to colour: show the start.
+    if state.words.is_empty() { return Cut { before: claude_search.snippet(text, 0, 0), word: "", after: "" } }
+    let size = state.words[0].len()
     let at = hit.at.to_u64()
     let line = claude_search.snippet(text, at, size)
     // `snippet` starts up to BEFORE bytes ahead of the word, on a character
@@ -507,8 +621,8 @@ fn who_of(who: claude_search.Who, source: claude_search.Source) -> str {
 pub fn footer(state: State) -> str {
     if !state.ready { return "Reading sessions…" }
     let searched = "${state.corpus.files} ${if state.corpus.files == 1 { "session" } else { "sessions" }} searched"
-    if state.words.is_empty() { return "$searched · read in ${millis(state.load_ns)} ms · type to search" }
-    let matches = if state.hits.len() == 1 { "1 match" } else { "${state.hits.len()} matches" }
+    if state.words.is_empty() && !state.filter.any() { return "$searched · read in ${millis(state.load_ns)} ms · type to search" }
+    let matches = counted(state.hits.len(), state.words.is_empty())
     "$matches · $searched · last search ${millis(state.search_ns)} ms"
 }
 
@@ -573,6 +687,21 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.chart = Chart.over(state.corpus)
             state.hover = -1
             search(mut state)
+        }
+        .Look => { if state.ready { state.look = true } }
+        .Refreshed { anchor } => refresh(mut state, anchor),
+        .Today { day } => state.today = day,
+        .Toggle { prefix, value } => {
+            state.query = toggled(state.query, prefix, value)
+            state.notice = ""
+            search(mut state)
+            cmds.focus(box_id())
+        }
+        .ClearFilters => {
+            state.query = without_filters(state.query)
+            state.notice = ""
+            search(mut state)
+            cmds.focus(box_id())
         }
         .Hover { bar } => state.hover = bar,
         .Bar { bar } => {
@@ -642,10 +771,148 @@ fn copy(mut state: State) {
 /// Searches the text in memory for what is in the box, and times it.
 pub fn search(mut state: State) {
     let started = std.perf.now_ns()
-    state.words = claude_search.lower_words([state.query.clone()])
-    state.corpus.search(state.words, mut state.hits)
+    let asked = read_query(state.query)
+    state.words = asked.words
+    state.filter = asked.filter
+    state.problem = asked.problem
+    let listed = !state.words.is_empty() || state.filter.any()
+    if state.words.is_empty() {
+        // Filters alone list every message they let through.
+        if listed { state.corpus.browse(state.filter, mut state.hits) } else { state.hits.clear() }
+    } else {
+        state.corpus.search(state.words, state.filter, mut state.hits)
+    }
     state.selected = 0
     state.list = list_of(state.hits.len(), state.view_h)
-    state.chart.count(state.corpus, state.hits, state.words.is_empty())
+    let what: Counting = if !listed { .Everything } else if state.words.is_empty() { .Messages } else { .Matches }
+    state.chart.count(state.corpus, state.hits, what)
     state.search_ns = std.perf.now_ns() - started
+}
+
+/// The result that is selected, named by things that stay the same when
+/// sessions are read again: its time, its session, and which piece of the
+/// message matched. Message numbers do not stay the same.
+@derive(Eq, Show)
+pub struct Anchor { found: bool = false, when_ms: i64 = 0, session: str = "", piece: u32 = 0 }
+
+pub fn State.anchor(state: State) -> Anchor {
+    let .Some(hit) = state.chosen() else { return Anchor {} }
+    let message = state.corpus.messages[hit.message.to_u64()]
+    Anchor {
+        found: true,
+        when_ms: message.when_ms,
+        session: state.corpus.sessions[message.session.to_u64()].clone(),
+        piece: hit.piece - message.first_piece,
+    }
+}
+
+/// New sessions arrived and `state.corpus` is already the new one. Searches
+/// again, then puts the selection back on the same result and moves the list
+/// by as many rows as were added above it, so nothing on screen jumps.
+fn refresh(mut state: State, anchor: Anchor) {
+    let was_selected = state.selected.to_i64()
+    let was_offset = state.list.offset()
+    let was_ns = state.search_ns
+    state.chart = Chart.keeping(state.corpus, state.chart.names)
+    search(mut state)
+    state.search_ns = was_ns
+    if state.hits.is_empty() { return }
+    let now = std.num.min(was_selected, state.hits.len().to_i64() - 1)
+    if anchor.found {
+        for i in 0..state.hits.len() {
+            let hit = state.hits[i]
+            let message = state.corpus.messages[hit.message.to_u64()]
+            if message.when_ms == anchor.when_ms && hit.piece - message.first_piece == anchor.piece && state.corpus.sessions[message.session.to_u64()] == anchor.session {
+                now = i.to_i64()
+                break
+            }
+        }
+    }
+    state.selected = now.to_u64()
+    let _ = state.list.scroll_to(std.num.max(was_offset + (now - was_selected) * ui.engine.units(ROW_H), 0))
+}
+
+/// What the box asks for: the words to find, the filters, and what was
+/// wrong with a filter, if anything.
+pub struct Asked { words: Vec<str> = [], filter: Filter = Filter {}, problem: str = "" }
+
+/// The filter words. Each is the Terminal tool's switch of the same name.
+const FILTER_WORDS: [str; 3] = ["by:", "repo:", "since:"]
+
+/// Splits the box into words and filters. `by:me`, `by:claude`,
+/// `repo:NAME` and `since:2026-12-31` are filters; every other word must be
+/// found in the text.
+pub fn read_query(query: str) -> Asked {
+    let asked = Asked {}
+    for word in claude_search.lower_words([query.clone()]) {
+        if word.starts_with("by:") {
+            match word["by:".len()..word.len()] {
+                "me" => asked.filter.who = .Some(.Me),
+                "claude" => asked.filter.who = .Some(.Claude),
+                _ => asked.problem = "by: wants me or claude",
+            }
+        } else if word.starts_with("repo:") {
+            asked.filter.repo = word["repo:".len()..word.len()].clone()
+        } else if word.starts_with("since:") {
+            let date = try std.time.parse_date(word["since:".len()..word.len()])
+            match date {
+                .Ok(day) => asked.filter.since = .Some(std.time.days_from_civil(day)),
+                .Err(_) => asked.problem = "since: wants a date like 2026-12-31",
+            }
+        } else {
+            asked.words.push(word.clone())
+        }
+    }
+    asked
+}
+
+fn is_filter(word: str, prefix: str) -> bool {
+    std.text.ascii_lower_str(word).starts_with(prefix)
+}
+
+/// The box's text with the filter `prefix` + `value` switched: taken out
+/// when it was there, else put in, in place of any other filter of that
+/// kind. Filters go in front and the words keep their order, so the cursor,
+/// which the field leaves at the end, is where typing goes on.
+pub fn toggled(query: str, prefix: str, value: str) -> str {
+    let token = "$prefix$value"
+    let had = false
+    let out = ""
+    for word in query.split(" ") {
+        if word.is_empty() { continue }
+        if is_filter(word, prefix) {
+            if std.text.ascii_lower_str(word) == token { had = true }
+            continue
+        }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if had { return out }
+    "$token $out"
+}
+
+fn is_any_filter(word: str) -> bool {
+    for prefix in FILTER_WORDS {
+        if is_filter(word, prefix) { return true }
+    }
+    false
+}
+
+/// The box's text with every filter taken out.
+pub fn without_filters(query: str) -> str {
+    let out = ""
+    for word in query.split(" ") {
+        if word.is_empty() || is_any_filter(word) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// The word a click on a repo in the legend puts after `repo:`. A filter
+/// is one word, so a name with a space in it is cut at the space: `repo:`
+/// matches part of a name, and that part still finds it.
+pub fn repo_word(move name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    lower[0..(lower.find(" ") ?? lower.len())].clone()
 }
