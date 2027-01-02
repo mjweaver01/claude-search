@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The text the window searches, held in memory. `load` reads the session
 // files once, keeps what I typed and what Claude wrote, and closes every
@@ -10,7 +10,7 @@ const CHUNK: u64 = 262144
 /// One run of text in `Corpus.text`: who wrote it, where it is, and which
 /// message it belongs to.
 @derive(Copy)
-pub struct Piece { who: claude_search.Who, from: u64, to: u64, message: u32 }
+pub struct Piece { who: blood_search.Who, from: u64, to: u64, message: u32 }
 
 /// One message, without its text. `place` and `session` index the corpus's
 /// lists of folders and session ids. `local_ms` is `when_ms` moved to my
@@ -21,7 +21,7 @@ pub struct Message {
     local_ms: i64,
     place: u32,
     session: u32,
-    source: claude_search.Source,
+    source: blood_search.Source,
     first_piece: u32,
     pieces: u32,
 }
@@ -51,7 +51,7 @@ pub struct Part {
     spans: Vec<Span> = [],
     places: Vec<str> = [],
     sessions: Vec<str> = [],
-    source: claude_search.Source = .Session,
+    source: blood_search.Source = .Session,
     modified_ns: i64 = 0,
     bad_lines: u64 = 0,
     unread_files: u64 = 0,
@@ -67,7 +67,7 @@ pub struct Note { when_ms: i64, uuid: str, place: u32, session: u32, first_span:
 
 /// One piece inside a `Part`: who wrote it and where it is in the part's text.
 @derive(Copy)
-pub struct Span { who: claude_search.Who, from: u64, to: u64 }
+pub struct Span { who: blood_search.Who, from: u64, to: u64 }
 
 /// Where one message sits before sorting: its time, and which part and note.
 @derive(Copy)
@@ -146,7 +146,7 @@ pub fn Library.corpus(library: Library) -> Corpus needs { std.sys.Clock } {
 /// A file that went away, shrank, or changed without growing cannot be
 /// patched, so then everything is read again from the start.
 pub fn Library.refresh(mut library: Library) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    let slices = claude_search.session_slices(std.path.join(library.claude_dir, "projects"), false)
+    let slices = blood_search.session_slices(std.path.join(library.claude_dir, "projects"), false)
     let now = files_of(slices)
     if !library.still_fits(now) {
         library.files.clear()
@@ -154,7 +154,7 @@ pub fn Library.refresh(mut library: Library) -> bool needs { std.sys.Fs, std.tas
     }
     // The work: every slice of a new file, and one slice for what was added
     // to a known file. `owner` says which entry of `files` each belongs to.
-    let work: Vec<claude_search.Slice> = []
+    let work: Vec<blood_search.Slice> = []
     let owner: Vec<u32> = []
     let index: Map<str, u64> = Map.new()
     for i in 0..library.files.len() { index.insert(library.files[i].path.clone(), i) }
@@ -163,7 +163,7 @@ pub fn Library.refresh(mut library: Library) -> bool needs { std.sys.Fs, std.tas
             let known = library.files[at]
             if file.len == known.len && file.modified_ns == known.modified_ns { continue }
             if file.len > known.done {
-                work.push(claude_search.Slice { path: file.path.clone(), session: session_of(slices, file.path), subagent: false, modified_ns: file.modified_ns, from: known.done, to: file.len })
+                work.push(blood_search.Slice { path: file.path.clone(), session: session_of(slices, file.path), subagent: false, modified_ns: file.modified_ns, from: known.done, to: file.len })
                 owner.push(at.to_u32())
             }
             library.files[at].len = file.len
@@ -195,7 +195,7 @@ pub fn Library.refresh(mut library: Library) -> bool needs { std.sys.Fs, std.tas
     library.parts.append_move(move parts)
     // Which old prompts are shown depends on which sessions still have a
     // file, so history is read again whenever anything changed.
-    if changed { library.read_history(claude_search.live_sessions(slices)) }
+    if changed { library.read_history(blood_search.live_sessions(slices)) }
     changed
 }
 
@@ -203,7 +203,7 @@ pub fn Library.refresh(mut library: Library) -> bool needs { std.sys.Fs, std.tas
 struct Listed { path: str, len: u64, modified_ns: i64 }
 
 /// The files behind a list of slices, each once, with its full length.
-fn files_of(slices: Vec<claude_search.Slice>) -> Vec<Listed> {
+fn files_of(slices: Vec<blood_search.Slice>) -> Vec<Listed> {
     let files: Vec<Listed> = []
     for slice in slices {
         if slice.from == 0 { files.push(Listed { path: slice.path.clone(), len: slice.to, modified_ns: slice.modified_ns }) }
@@ -212,7 +212,7 @@ fn files_of(slices: Vec<claude_search.Slice>) -> Vec<Listed> {
     files
 }
 
-fn session_of(slices: Vec<claude_search.Slice>, path: str) -> str {
+fn session_of(slices: Vec<blood_search.Slice>, path: str) -> str {
     for slice in slices {
         if slice.path == path { return slice.session.clone() }
     }
@@ -259,7 +259,7 @@ fn stamp_of(path: str) -> (u64, i64) needs { std.sys.Fs } {
 }
 
 /// Reads one slice. A file that cannot be read is counted, not fatal.
-pub fn read_slice(slice: claude_search.Slice) -> Part needs { std.sys.Fs } {
+pub fn read_slice(slice: blood_search.Slice) -> Part needs { std.sys.Fs } {
     let part = read_slice_lines(slice) catch {
         std.sys.IoError { .. } => Part { unread_files: if slice.from == 0 { 1 } else { 0 }, done: slice.from },
     }
@@ -275,7 +275,7 @@ pub fn read_slice(slice: claude_search.Slice) -> Part needs { std.sys.Fs } {
 /// A line belongs to the slice it starts in, and is read to its end even
 /// past `slice.to`. A last line with no newline yet is still being written:
 /// it is left for the next read, and `Part.done` says where it starts.
-fn read_slice_lines(slice: claude_search.Slice) -> Part needs { std.sys.Fs } fails { std.sys.IoError } {
+fn read_slice_lines(slice: blood_search.Slice) -> Part needs { std.sys.Fs } fails { std.sys.IoError } {
     let len = std.sys.Fs.lstat(slice.path)?.len
     let fd = std.sys.Fs.open(slice.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -309,7 +309,7 @@ pub struct LineReader {
 /// Takes the next chunk, which starts at byte `at` of the file, and keeps
 /// every line that ends in it.
 pub fn LineReader.feed(mut reader: LineReader, chunk: [u8], at: u64, mut part: Part) {
-    let want = claude_search.Want { me: true, claude: true, tools: false }
+    let want = blood_search.Want { me: true, claude: true, tools: false }
     let p: u64 = 0
     while p < chunk.len() {
         let end = std.bytes.find_byte(chunk, p, chunk.len(), '\n')
@@ -337,7 +337,7 @@ pub fn LineReader.feed(mut reader: LineReader, chunk: [u8], at: u64, mut part: P
 
 /// Walks the lines of `data` from `start` and keeps the messages in `part`.
 pub fn keep_lines(data: [u8], start: u64, mut part: Part) {
-    let want = claude_search.Want { me: true, claude: true, tools: false }
+    let want = blood_search.Want { me: true, claude: true, tools: false }
     let at = start
     while at < data.len() {
         let end = std.bytes.find_byte(data, at, data.len(), '\n')
@@ -346,13 +346,13 @@ pub fn keep_lines(data: [u8], start: u64, mut part: Part) {
     }
 }
 
-fn keep_line(line: [u8], want: claude_search.Want, mut part: Part) {
+fn keep_line(line: [u8], want: blood_search.Want, mut part: Part) {
     if line.is_empty() { return }
-    if !claude_search.looks_whole(line) {
+    if !blood_search.looks_whole(line) {
         part.bad_lines += 1
         return
     }
-    let parsed = try claude_search.parse_line(line, want)
+    let parsed = try blood_search.parse_line(line, want)
     match move parsed {
         .Ok(.Some(message)) => keep_message(message, mut part),
         .Ok(.None) => (),
@@ -360,7 +360,7 @@ fn keep_line(line: [u8], want: claude_search.Want, mut part: Part) {
     }
 }
 
-fn keep_message(message: claude_search.Message, mut part: Part) {
+fn keep_message(message: blood_search.Message, mut part: Part) {
     let first_span = part.spans.len().to_u32()
     for piece in message.pieces { push_span(mut part, piece.who, piece.text) }
     part.notes.push(Note {
@@ -373,7 +373,7 @@ fn keep_message(message: claude_search.Message, mut part: Part) {
     })
 }
 
-fn push_span(mut part: Part, who: claude_search.Who, text: str) {
+fn push_span(mut part: Part, who: blood_search.Who, text: str) {
     let from = part.text.len()
     part.text.push(text)
     part.spans.push(Span { who, from, to: part.text.len() })
@@ -412,11 +412,11 @@ pub fn keep_history(data: [u8], live: Set<str>, mut part: Part) {
 
 fn keep_history_line(line: [u8], live: Set<str>, mut seen: Map<str, u32>, mut part: Part) {
     if line.is_empty() { return }
-    if !claude_search.looks_whole(line) {
+    if !blood_search.looks_whole(line) {
         part.bad_lines += 1
         return
     }
-    let .Some(prompt) = (try claude_search.parse_history_line(line)).ok() else {
+    let .Some(prompt) = (try blood_search.parse_history_line(line)).ok() else {
         part.bad_lines += 1
         return
     }
@@ -483,7 +483,7 @@ pub fn merge(parts: Vec<Part>, once: bool) -> Corpus needs { std.sys.Clock } {
 }
 
 /// Every message of every part, newest first. Ties put the most recently
-/// written file first, as `claude_search.sort_newest_first` does.
+/// written file first, as `blood_search.sort_newest_first` does.
 fn sorted_refs(parts: Vec<Part>) -> Vec<Ref> {
     let refs: Vec<Ref> = []
     for p in 0..parts.len() {
@@ -528,7 +528,7 @@ pub fn Corpus.search(corpus: Corpus, words: [str], filter: Filter, mut out: Vec<
     let at: u64 = 0
     let last: u64 = std.u64.MAX
     while p < count {
-        let found = claude_search.find_word(hay, at, hay.len(), word)
+        let found = blood_search.find_word(hay, at, hay.len(), word)
         if found == hay.len() { break }
         while corpus.pieces[p].to <= found { p += 1 }
         let piece = corpus.pieces[p]
@@ -538,7 +538,7 @@ pub fn Corpus.search(corpus: Corpus, words: [str], filter: Filter, mut out: Vec<
             continue
         }
         if piece.message.to_u64() != last && corpus.passes(filter, places, piece) && has_others(hay, piece, words, lead) {
-            let first = if lead == 0 { found } else { claude_search.find_word(hay, piece.from, piece.to, words[0]) }
+            let first = if lead == 0 { found } else { blood_search.find_word(hay, piece.from, piece.to, words[0]) }
             out.push(Match { message: piece.message, piece: p.to_u32(), at: (first - piece.from).to_u32() })
             last = piece.message.to_u64()
         }
@@ -552,7 +552,7 @@ pub fn Corpus.search(corpus: Corpus, words: [str], filter: Filter, mut out: Vec<
 @derive(Eq, Show)
 pub struct Filter {
     /// Only what this speaker wrote, when set.
-    who: Option<claude_search.Who> = .None,
+    who: Option<blood_search.Who> = .None,
     /// Only repos whose name has this in it, in lower case. Empty is any.
     repo: str = "",
     /// Only messages from this day on, counted from 1970 on my clock.
@@ -566,7 +566,7 @@ pub fn Filter.any(filter: Filter) -> bool {
 /// For each entry of `places`, whether the repo filter lets it through.
 /// Worked out once for a search, not once for each message.
 fn Corpus.places_in(corpus: Corpus, filter: Filter) -> Vec<bool> {
-    [filter.repo.is_empty() || std.text.ascii_lower_str(claude_search.repo_name(place)).contains(filter.repo) for place in corpus.places]
+    [filter.repo.is_empty() || std.text.ascii_lower_str(blood_search.repo_name(place)).contains(filter.repo) for place in corpus.places]
 }
 
 fn Corpus.passes(corpus: Corpus, filter: Filter, places: Vec<bool>, piece: Piece) -> bool {
@@ -577,7 +577,7 @@ fn Corpus.passes(corpus: Corpus, filter: Filter, places: Vec<bool>, piece: Piece
     true
 }
 
-fn same_who(a: claude_search.Who, b: claude_search.Who) -> bool {
+fn same_who(a: blood_search.Who, b: blood_search.Who) -> bool {
     (a is .Me) == (b is .Me)
 }
 
@@ -606,7 +606,7 @@ fn longest(words: [str]) -> u64 {
 /// True when every word but `words[lead]` is inside the piece too.
 fn has_others(hay: [u8], piece: Piece, words: [str], lead: u64) -> bool {
     for i in 0..words.len() {
-        if i != lead && claude_search.find_word(hay, piece.from, piece.to, words[i]) == piece.to { return false }
+        if i != lead && blood_search.find_word(hay, piece.from, piece.to, words[i]) == piece.to { return false }
     }
     true
 }
@@ -618,15 +618,15 @@ pub fn Corpus.piece_text(corpus: Corpus, piece: u64) -> view str {
 }
 
 /// A match in the Terminal tool's shape, with its one line of context.
-pub fn Corpus.hit(corpus: Corpus, found: Match, first_word: u64) -> claude_search.Hit {
+pub fn Corpus.hit(corpus: Corpus, found: Match, first_word: u64) -> blood_search.Hit {
     let message = corpus.messages[found.message.to_u64()]
     let piece = corpus.pieces[found.piece.to_u64()]
-    claude_search.Hit {
+    blood_search.Hit {
         when_ms: message.when_ms,
         cwd: corpus.places[message.place.to_u64()].clone(),
         who: piece.who,
         source: message.source,
-        line: claude_search.snippet(corpus.text[piece.from..piece.to], found.at.to_u64(), first_word),
+        line: blood_search.snippet(corpus.text[piece.from..piece.to], found.at.to_u64(), first_word),
         session: corpus.sessions[message.session.to_u64()].clone(),
         uuid: "",
         modified_ns: 0,

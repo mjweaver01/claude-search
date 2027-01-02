@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the window and wraps it in "Claude Search.app" in this folder, so it
+# Builds the window and wraps it in "Blood Search.app" in this folder, so it
 # can be opened with a double-click. Nothing is installed anywhere else.
 set -eu
 cd "$(dirname "$0")"
@@ -13,26 +13,26 @@ if [ -z "$BLOOD" ]; then
     echo "blood was not found. Install Blood, or run: BLOOD=/path/to/blood ./make-app.sh" >&2
     exit 1
 fi
-APP="Claude Search.app"
+APP="Blood Search.app"
 
-"$BLOOD" build --release claude_search.window.main -o ./claude-search-window
+"$BLOOD" build --release blood_search.window.main -o ./blood-search-window
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp ./claude-search-window "$APP/Contents/MacOS/claude-search-window"
+cp ./blood-search-window "$APP/Contents/MacOS/blood-search-window"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Claude Search</string>
+    <string>Blood Search</string>
     <key>CFBundleDisplayName</key>
-    <string>Claude Search</string>
+    <string>Blood Search</string>
     <key>CFBundleIdentifier</key>
-    <string>local.claude-search.window</string>
+    <string>local.blood-search.window</string>
     <key>CFBundleExecutable</key>
-    <string>claude-search-window</string>
+    <string>blood-search-window</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

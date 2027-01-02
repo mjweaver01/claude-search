@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // Filters: words in the box such as `by:me`, and the chips that write them.
 // Every session here is made up. `Fake`, `week` and `said` are from the

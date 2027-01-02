@@ -1,6 +1,6 @@
-namespace claude_search.window.bench
+namespace blood_search.window.bench
 
-// Timing on the real sessions: `blood run claude_search.window.bench.main`.
+// Timing on the real sessions: `blood run blood_search.window.bench.main`.
 // It prints numbers only, never any session text.
 
 const QUERIES: [str; 12] = ["e", "th", "the", "error", "blood", "function", "parser json", "claude search window", "a b c", "zzzzqqqq", "fix the test", "commit"]
@@ -10,7 +10,7 @@ const TYPED: str = "claude search window parser"
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
-        let home = claude_search.claude_home()
+        let home = blood_search.claude_home()
         measure(home, 1, true)
         frames(home, 1)
         measure(home, 10, false)
@@ -24,14 +24,14 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 fn frames(home: str, times: u64)
     needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio }
 {
-    let runner = ui.app.Runner.open_headless<claude_search.window.Win, claude_search.window.Msg>()
+    let runner = ui.app.Runner.open_headless<blood_search.window.Win, blood_search.window.Msg>()
     defer runner.close()
     runner.set_quit_policy(.Explicit)
     runner.set_idle_wait_ms(0)
-    let state = claude_search.window.State.new(home.clone())
+    let state = blood_search.window.State.new(home.clone())
     let _ = step(mut runner, mut state, .Started)
     state.reload = false
-    state.corpus = claude_search.window.load(home, times)
+    state.corpus = blood_search.window.load(home, times)
     let _ = step(mut runner, mut state, .Loaded { took_ns: 0 })
     let typing = Spread {}
     let search_only = Spread {}
@@ -77,26 +77,26 @@ fn frames(home: str, times: u64)
         if size > state.corpus.pieces[longest].to - state.corpus.pieces[longest].from { longest = p }
     }
     let piece = state.corpus.pieces[longest]
-    state.hits = [claude_search.window.Match { message: piece.message, piece: longest.to_u32(), at: 0 }]
+    state.hits = [blood_search.window.Match { message: piece.message, piece: longest.to_u32(), at: 0 }]
     state.words = ["e"]
     state.selected = 0
-    state.list = claude_search.window.list_of(1, 492.0)
+    state.list = blood_search.window.list_of(1, 492.0)
     let first = step(mut runner, mut state, .Wheel { dy: 0.0 })
     let again = step(mut runner, mut state, .Resized { height: 679.0 })
-    say("  files x$times, previewing the longest message (${piece.to - piece.from} bytes): first frame ${claude_search.window.millis(first)} ms, next ${claude_search.window.millis(again)} ms")
+    say("  files x$times, previewing the longest message (${piece.to - piece.from} bytes): first frame ${blood_search.window.millis(first)} ms, next ${blood_search.window.millis(again)} ms")
     let resize = Spread {}
     for i in 0..60 { resize.add(step(mut runner, mut state, .Resized { height: 680.0 - (i * 5).to_f32() })) }
     say("  files x$times, 60 heights: ${resize.show()}")
 }
 
 /// Hands one message to `on`, draws, and says how long both took.
-fn step(mut runner: ui.app.Runner<claude_search.window.Win, claude_search.window.Msg>, mut state: claude_search.window.State, move msg: claude_search.window.Msg) -> u64
+fn step(mut runner: ui.app.Runner<blood_search.window.Win, blood_search.window.Msg>, mut state: blood_search.window.State, move msg: blood_search.window.Msg) -> u64
     needs { ui.WindowHost }
 {
     let started = std.perf.now_ns()
-    let _ = runner.send(mut state, .Main, move msg, claude_search.window.on)
+    let _ = runner.send(mut state, .Main, move msg, blood_search.window.on)
     for _ in 0..2 {
-        let _ = runner.next(mut state, claude_search.window.shell, claude_search.window.draw, claude_search.window.on)
+        let _ = runner.next(mut state, blood_search.window.shell, blood_search.window.draw, blood_search.window.on)
     }
     std.perf.now_ns() - started
 }
@@ -110,19 +110,19 @@ fn Spread.show(mut spread: Spread) -> str {
     spread.all.sort()
     let n = spread.all.len()
     let over = spread.all.filter { ns => ns > 8000000 }.len()
-    "median ${claude_search.window.millis(spread.all[n / 2])} ms, 95% under ${claude_search.window.millis(spread.all[n * 95 / 100])} ms, slowest ${claude_search.window.millis(spread.all[n - 1])} ms, $over of $n over 8 ms"
+    "median ${blood_search.window.millis(spread.all[n / 2])} ms, 95% under ${blood_search.window.millis(spread.all[n * 95 / 100])} ms, slowest ${blood_search.window.millis(spread.all[n - 1])} ms, $over of $n over 8 ms"
 }
 
 fn measure(home: str, times: u64, check: bool)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Stdio }
 {
     let started = std.perf.now_ns()
-    let corpus = claude_search.window.load(home, times)
+    let corpus = blood_search.window.load(home, times)
     let load_ns = std.perf.now_ns() - started
-    say("files x$times: read in ${claude_search.window.millis(load_ns)} ms: ${corpus.files} files, ${claude_search.megabytes(corpus.bytes)} MB on disk, ${corpus.messages.len()} messages, ${corpus.pieces.len()} pieces, ${claude_search.megabytes(corpus.text.len())} MB of text kept, ${corpus.bad_lines} bad lines, ${corpus.unread_files} unread")
+    say("files x$times: read in ${blood_search.window.millis(load_ns)} ms: ${corpus.files} files, ${blood_search.megabytes(corpus.bytes)} MB on disk, ${corpus.messages.len()} messages, ${corpus.pieces.len()} pieces, ${blood_search.megabytes(corpus.text.len())} MB of text kept, ${corpus.bad_lines} bad lines, ${corpus.unread_files} unread")
     if check {
         // What the window does every two seconds: look, and find nothing new.
-        let library = claude_search.window.Library.new(home)
+        let library = blood_search.window.Library.new(home)
         let _ = library.refresh()
         let looks = Spread {}
         let changed: u64 = 0
@@ -134,33 +134,33 @@ fn measure(home: str, times: u64, check: bool)
         say("  50 looks for new sessions ($changed found something): ${looks.show()}")
         let t0 = std.perf.now_ns()
         let again = library.corpus()
-        say("  putting ${again.messages.len()} messages back in order after a look finds something: ${claude_search.window.millis(std.perf.now_ns() - t0)} ms")
+        say("  putting ${again.messages.len()} messages back in order after a look finds something: ${blood_search.window.millis(std.perf.now_ns() - t0)} ms")
     }
-    let found: Vec<claude_search.window.Match> = []
+    let found: Vec<blood_search.window.Match> = []
     let worst: u64 = 0
     for q in 0..QUERIES.len() {
-        let words = claude_search.lower_words([QUERIES[q].clone()])
+        let words = blood_search.lower_words([QUERIES[q].clone()])
         let best: u64 = std.u64.MAX
         let slowest: u64 = 0
         for _ in 0..9 {
             let t0 = std.perf.now_ns()
-            corpus.search(words, claude_search.window.Filter {}, mut found)
+            corpus.search(words, blood_search.window.Filter {}, mut found)
             let took = std.perf.now_ns() - t0
             best = std.num.min(best, took)
             slowest = std.num.max(slowest, took)
         }
         worst = std.num.max(worst, slowest)
         let same = if check { agrees(home, corpus, words, found) } else { "" }
-        say("  query ${q + 1} (${words.len()} words, ${QUERIES[q].len()} letters): ${found.len()} matches, best ${claude_search.window.millis(best)} ms, worst ${claude_search.window.millis(slowest)} ms of 9 $same")
+        say("  query ${q + 1} (${words.len()} words, ${QUERIES[q].len()} letters): ${found.len()} matches, best ${blood_search.window.millis(best)} ms, worst ${blood_search.window.millis(slowest)} ms of 9 $same")
     }
-    say("  slowest search: ${claude_search.window.millis(worst)} ms")
+    say("  slowest search: ${blood_search.window.millis(worst)} ms")
 }
 
 /// Runs the Terminal tool's search too and says whether it agrees.
-fn agrees(home: str, corpus: claude_search.window.Corpus, words: Vec<str>, found: Vec<claude_search.window.Match>) -> str
+fn agrees(home: str, corpus: blood_search.window.Corpus, words: Vec<str>, found: Vec<blood_search.window.Match>) -> str
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
 {
-    let terminal = claude_search.search_in(home, claude_search.Options { words: words.clone() })
+    let terminal = blood_search.search_in(home, blood_search.Options { words: words.clone() })
     if terminal.kept.len() != found.len() { return "[Terminal tool: ${terminal.kept.len()} matches, DIFFERENT]" }
     let differ: u64 = 0
     for i in 0..found.len() {

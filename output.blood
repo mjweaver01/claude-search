@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // Choosing which hits to show and turning them into text.
 

@@ -1,17 +1,17 @@
-# claude-search
+# blood-search
 
 Search your past [Claude Code](https://code.claude.com/docs) sessions on a Mac. Find the conversation where you fixed that bug last month, read the message, and get the command that resumes the session.
 
 It comes in two forms that search the same text:
 
 - **A Mac window** that searches as you type, with filters, a chart of matches over time, and new sessions showing up by themselves.
-- **A Terminal tool**, `claude-search WORDS`, with switches for repo, date and speaker.
+- **A Terminal tool**, `blood-search WORDS`, with switches for repo, date and speaker.
 
 Everything stays on your Mac. Neither program uses the network.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
-  <img alt="The Claude Search window: a search box, a chart of matches per day coloured by repo, a list of results, and the whole selected message on the right." src="docs/window-light.png">
+  <img alt="The Blood Search window: a search box, a chart of matches per day coloured by repo, a list of results, and the whole selected message on the right." src="docs/window-light.png">
 </picture>
 
 <sub>The sessions in the picture are made up.</sub>
@@ -29,18 +29,18 @@ Everything stays on your Mac. Neither program uses the network.
 ## Install
 
 ```sh
-git clone https://github.com/mjweaver01/claude-search.git
-cd claude-search
-blood build --release -o ./claude-search    # the Terminal tool
-./make-app.sh                               # the window, as "Claude Search.app" in this folder
+git clone https://github.com/mjweaver01/blood-search.git
+cd blood-search
+blood build --release -o ./blood-search    # the Terminal tool
+./make-app.sh                               # the window, as "Blood Search.app" in this folder
 ```
 
-The first build downloads Blood's `ui` packages and takes a minute or two. Nothing is installed outside this folder. To keep the app, drag `Claude Search.app` to Applications yourself.
+The first build downloads Blood's `ui` packages and takes a minute or two. Nothing is installed outside this folder. To keep the app, drag `Blood Search.app` to Applications yourself.
 
 ## The window
 
 ```sh
-open "Claude Search.app"      # or double-click it in Finder
+open "Blood Search.app"      # or double-click it in Finder
 ```
 
 Type to search. Every word must match, in any order and any case.
@@ -85,9 +85,9 @@ Filters are words in the search box, so they work from the keyboard. The chips u
 ## The Terminal tool
 
 ```sh
-./claude-search parser json            # every word must match, any case
-./claude-search deploy --me --since 2026-12-01
-./claude-search "npm install" --tools --repo my-shop --limit 5
+./blood-search parser json            # every word must match, any case
+./blood-search deploy --me --since 2026-12-01
+./blood-search "npm install" --tools --repo my-shop --limit 5
 ```
 
 Each match prints three lines, newest first:
@@ -146,8 +146,8 @@ Prompts you typed stay in `history.jsonl` after their session is deleted. Those 
 ```sh
 blood test                          # 103 tests, all on made-up sessions
 blood check && blood lint
-blood run claude_search.window.bench.main          # timings on your own sessions, numbers only
-blood run claude_search.window.shots.main -- OUT   # pictures of the window, made-up sessions
+blood run blood_search.window.bench.main          # timings on your own sessions, numbers only
+blood run blood_search.window.shots.main -- OUT   # pictures of the window, made-up sessions
 ```
 
 `workspace.blood` pins Blood 0.0.30 and lists two packages: this folder (the Terminal tool) and `window/`.

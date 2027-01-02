@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The window without a window: `ui.FakeShell` stands in for the GPU and
 // `ui.OutlineText` for fonts. Every session here is made up.

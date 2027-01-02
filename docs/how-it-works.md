@@ -1,4 +1,4 @@
-# How claude-search works
+# How blood-search works
 
 A walk through the code, in reading order, with the [Blood](https://github.com/anomalyco/blood) ideas each part uses. It is written for someone learning Blood: each section names the files to open and what to look for.
 
@@ -52,7 +52,7 @@ Read the files at the top of the repo in this order. Each has a `*_tests.blood` 
 
 ### Why it is a second package
 
-`window/` is its own package, `claude_search.window`, and depends on this one with `.Path { path: ".." }`. When the window was a second `main` in the same package, the Terminal binary linked AppKit and Metal too. As a workspace member it does not: `./claude-search` links only libSystem.
+`window/` is its own package, `blood_search.window`, and depends on this one with `.Path { path: ".." }`. When the window was a second `main` in the same package, the Terminal binary linked AppKit and Metal too. As a workspace member it does not: `./blood-search` links only libSystem.
 
 `window/package.blood` gives `ui` the two things `blood pkg add ui --dry-run` asks for (`allow_ffi`, and one callback by name) and `ui.app` one (`allow_ffi`).
 
@@ -151,7 +151,7 @@ Reading is in `window/corpus.blood`, in three layers:
 2. **`LineReader.feed`** cuts the chunks into lines. A line that ends in a later chunk waits in `pending`. Each whole line goes to `keep_line`, which uses the Terminal tool's own `parse_line` and keeps the text in a `Part`.
 3. **`merge`** sorts the messages of all parts newest first, drops the copies a branched session makes, and lays the text end to end in one `str`, `Corpus.text`.
 
-`Corpus.search` looks for the longest word with `claude_search.find_word`, finds which piece that place is in, and checks the other words inside that piece. Matches come out already in order, so there is no sort per key.
+`Corpus.search` looks for the longest word with `blood_search.find_word`, finds which piece that place is in, and checks the other words inside that piece. Matches come out already in order, so there is no sort per key.
 
 A test in `corpus_tests.blood` runs twelve queries through both this and the Terminal tool's `search_in` on the same made-up sessions and expects the same results. `bench.blood` does the same on your real sessions and prints only "same" or "differs".
 
@@ -218,8 +218,8 @@ What is left is mostly not this program's to trim. A window opened on a folder w
 `main_tests.blood` opens a `ui.Scene` with `ui.FakeShell` and `ui.OutlineText` (text measured without fonts), and sends real inputs: `.Commit { text }`, `.Key { key }`, `.Wheel { x, y, dy }`, `.Down` and `.Up` for a click. The `Fake` struct at the top wraps this so a test reads as typing and looking.
 
 ```sh
-blood run claude_search.window.bench.main          # timings on real sessions, numbers only
-blood run claude_search.window.shots.main -- OUT   # PNGs of each step, made-up sessions
+blood run blood_search.window.bench.main          # timings on real sessions, numbers only
+blood run blood_search.window.shots.main -- OUT   # PNGs of each step, made-up sessions
 #   add --light, and --small or --large, for the other mode and sizes
 ```
 
@@ -246,5 +246,5 @@ Frames were drawn by the real renderer into memory, not to the screen. One known
 `window/bench.blood` prints these numbers for your own history. It prints numbers only, never any session text:
 
 ```sh
-blood run claude_search.window.bench.main
+blood run blood_search.window.bench.main
 ```

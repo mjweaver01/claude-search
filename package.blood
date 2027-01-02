@@ -1,6 +1,6 @@
 Package {
-    name: "claude_search"
+    name: "blood_search"
     version: "0.1.0"
-    entry: "claude_search.main"
+    entry: "blood_search.main"
     ffi: Ffi {}
 }

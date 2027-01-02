@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The in-memory search must give what the Terminal tool gives. These tests
 // write made-up sessions to a temporary folder and run both over it.
@@ -40,7 +40,7 @@ fn write_sessions(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// One hit as text, without the fields only the Terminal tool fills in.
-fn show(hit: claude_search.Hit) -> str {
+fn show(hit: blood_search.Hit) -> str {
     "${hit.when_ms} ${hit.cwd} ${hit.who} ${hit.source is .History} ${hit.session} ${hit.line}"
 }
 
@@ -52,8 +52,8 @@ fn compare(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.
     assert corpus.bad_lines == 0
     let found: Vec<Match> = []
     for query in QUERIES {
-        let words = claude_search.lower_words([query.clone()])
-        let terminal = claude_search.search_in(dir, claude_search.Options { words: words.clone() })
+        let words = blood_search.lower_words([query.clone()])
+        let terminal = blood_search.search_in(dir, blood_search.Options { words: words.clone() })
         corpus.search(words, Filter {}, mut found)
         assert found.len() == terminal.kept.len()
         for i in 0..found.len() {
@@ -64,7 +64,7 @@ fn compare(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.
 
 test "the search in memory gives what the Terminal tool gives" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.os.Libc } {
-        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => compare(dir)? }?
+        std.r#test.with_temp_dir("blood-search-corpus-test") { dir => compare(dir)? }?
     }
 }
 
@@ -87,7 +87,7 @@ fn check_shape(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fa
 
 test "messages are kept once, newest first, with their pieces" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
-        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => check_shape(dir)? }?
+        std.r#test.with_temp_dir("blood-search-corpus-test") { dir => check_shape(dir)? }?
     }
 }
 
@@ -97,7 +97,7 @@ test "a slice that starts or ends inside a line still keeps whole lines" {
     keep_lines(data, 0, mut whole)
     assert whole.notes.len() == 3
     let from_second = Part {}
-    keep_lines(data, claude_search.first_line_start(data, 5), mut from_second)
+    keep_lines(data, blood_search.first_line_start(data, 5), mut from_second)
     assert from_second.notes.len() == 2
     assert from_second.notes[0].uuid == "a-1"
 }
@@ -166,7 +166,7 @@ fn grow(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { s
 
 test "a look reads only what was added, and a half-written line waits for its end" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
-        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => grow(dir)? }?
+        std.r#test.with_temp_dir("blood-search-corpus-test") { dir => grow(dir)? }?
     }
 }
 
@@ -214,20 +214,20 @@ fn compare_filters(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
     let corpus = load(dir, 1)
     let found: Vec<Match> = []
     let day = std.time.parse_date("2026-12-31") catch { std.Malformed { .. } => return }
-    let cases: Vec<(claude_search.Options, Filter)> = [
-        (claude_search.Options { words: [], only_me: true }, Filter { who: .Some(.Me) }),
-        (claude_search.Options { words: [], only_claude: true }, Filter { who: .Some(.Claude) }),
-        (claude_search.Options { words: [], repo: "other" }, Filter { repo: "other" }),
-        (claude_search.Options { words: [], repo: "dem" }, Filter { repo: "dem" }),
-        (claude_search.Options { words: [], since: .Some(day) }, Filter { since: .Some(std.time.days_from_civil(day)) }),
-        (claude_search.Options { words: [], only_me: true, repo: "demo", since: .Some(day) }, Filter { who: .Some(.Me), repo: "demo", since: .Some(std.time.days_from_civil(day)) }),
+    let cases: Vec<(blood_search.Options, Filter)> = [
+        (blood_search.Options { words: [], only_me: true }, Filter { who: .Some(.Me) }),
+        (blood_search.Options { words: [], only_claude: true }, Filter { who: .Some(.Claude) }),
+        (blood_search.Options { words: [], repo: "other" }, Filter { repo: "other" }),
+        (blood_search.Options { words: [], repo: "dem" }, Filter { repo: "dem" }),
+        (blood_search.Options { words: [], since: .Some(day) }, Filter { since: .Some(std.time.days_from_civil(day)) }),
+        (blood_search.Options { words: [], only_me: true, repo: "demo", since: .Some(day) }, Filter { who: .Some(.Me), repo: "demo", since: .Some(std.time.days_from_civil(day)) }),
     ]
     for query in QUERIES {
-        let words = claude_search.lower_words([query.clone()])
+        let words = blood_search.lower_words([query.clone()])
         for i in 0..cases.len() {
             let options = cases[i].0.clone()
             options.words = words.clone()
-            let terminal = claude_search.search_in(dir, options)
+            let terminal = blood_search.search_in(dir, options)
             corpus.search(words, cases[i].1, mut found)
             assert found.len() == terminal.kept.len()
             for k in 0..found.len() {
@@ -239,6 +239,6 @@ fn compare_filters(dir: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
 
 test "the filters give what the Terminal tool's switches give" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.os.Libc } {
-        std.r#test.with_temp_dir("claude-search-corpus-test") { dir => compare_filters(dir)? }?
+        std.r#test.with_temp_dir("blood-search-corpus-test") { dir => compare_filters(dir)? }?
     }
 }

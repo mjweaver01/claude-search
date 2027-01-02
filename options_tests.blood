@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 test "words are lower-cased and switches are read" {
     let options = parse_args(["Blood", "--tools", "PARSER", "--limit", "5"])?

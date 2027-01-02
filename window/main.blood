@@ -1,4 +1,4 @@
-namespace claude_search.window
+namespace blood_search.window
 
 // The Mac window. Read this file top to bottom:
 //   State  what the window remembers between frames
@@ -169,7 +169,7 @@ pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
-        let state = State.new(claude_search.claude_home())
+        let state = State.new(blood_search.claude_home())
         let open = runner.next(mut state, shell, draw, on)
         if !runner.is_open(.Main) { return 2 }
         let _ = runner.send(mut state, .Main, .Started, on)
@@ -263,7 +263,7 @@ pub fn says_dark(data: [u8]) -> bool {
 }
 
 pub fn shell(state: State, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window_with(.Main, "Claude Search", ui.app.WindowSpec {
+    sh.window_with(.Main, "Blood Search", ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.Size { w: state.open_w, h: state.open_h },
             min: .Some(ui.Size { w: MIN_W, h: MIN_H }),
@@ -560,7 +560,7 @@ pub fn pane_key(state: State, message: Message) -> str {
 
 /// The command that gets back into the session of `hit`, or why there is none.
 pub fn resume_of(state: State, hit: Match) -> str {
-    claude_search.resume_line(state.corpus.hit(hit, 0))
+    blood_search.resume_line(state.corpus.hit(hit, 0))
 }
 
 fn draw_footer(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
@@ -581,13 +581,13 @@ pub fn cut_of(state: State, i: u64) -> Cut {
     let hit = state.hits[i]
     let text = state.corpus.piece_text(hit.piece.to_u64())
     // With filters and no words there is no match to colour: show the start.
-    if state.words.is_empty() { return Cut { before: claude_search.snippet(text, 0, 0), word: "", after: "" } }
+    if state.words.is_empty() { return Cut { before: blood_search.snippet(text, 0, 0), word: "", after: "" } }
     let size = state.words[0].len()
     let at = hit.at.to_u64()
-    let line = claude_search.snippet(text, at, size)
+    let line = blood_search.snippet(text, at, size)
     // `snippet` starts up to BEFORE bytes ahead of the word, on a character
     // boundary, and puts "…" in front when it cut something off.
-    let from = text.floor_char_boundary(at - std.num.min(at, claude_search.BEFORE))
+    let from = text.floor_char_boundary(at - std.num.min(at, blood_search.BEFORE))
     let word_at = at - from + if from > 0 { "…".len() } else { 0 }
     Cut {
         before: line[0..word_at].clone(),
@@ -608,12 +608,12 @@ pub fn meta_of(state: State, i: u64) -> str {
     let message = state.corpus.messages[hit.message.to_u64()]
     let out = ""
     std.time.push_civil(mut out, std.time.utc(std.time.Timestamp { ns: message.local_ms * 1000000 }), "%F %H:%M")
-    out.push("  ${claude_search.repo_name(state.corpus.places[message.place.to_u64()])}  ")
+    out.push("  ${blood_search.repo_name(state.corpus.places[message.place.to_u64()])}  ")
     out.push(who_of(state.corpus.pieces[hit.piece.to_u64()].who, message.source))
     out
 }
 
-fn who_of(who: claude_search.Who, source: claude_search.Source) -> str {
+fn who_of(who: blood_search.Who, source: blood_search.Source) -> str {
     let name = if who is .Me { "me" } else { "claude" }
     if source is .History { "$name (history)" } else { name }
 }
@@ -844,7 +844,7 @@ const FILTER_WORDS: [str; 3] = ["by:", "repo:", "since:"]
 /// found in the text.
 pub fn read_query(query: str) -> Asked {
     let asked = Asked {}
-    for word in claude_search.lower_words([query.clone()]) {
+    for word in blood_search.lower_words([query.clone()]) {
         if word.starts_with("by:") {
             match word["by:".len()..word.len()] {
                 "me" => asked.filter.who = .Some(.Me),

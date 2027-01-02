@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // Finding the session files under ~/.claude and searching them. Files are
 // mapped read-only and searched in slices so every CPU core gets some.

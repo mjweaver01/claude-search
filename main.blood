@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 // The whole run, top to bottom: read options, then `search` finds files,
 // searches them in parallel, adds history, sorts and filters, then print.
@@ -17,7 +17,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 }
 
 fn explain(problem: BadUsage) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.eprintln("claude-search: ${problem.why}")
+    std.sys.Stdio.eprintln("blood-search: ${problem.why}")
     std.sys.Stdio.write_out(USAGE)?
     2
 }

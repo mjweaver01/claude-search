@@ -1,4 +1,4 @@
-namespace claude_search
+namespace blood_search
 
 test "find_word ignores case" {
     let hay = "The Quick brown FOX"
