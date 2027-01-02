@@ -258,6 +258,7 @@ fn Tree.add_entry(mut tree: Tree, folder: u32, found: Found, name: [u8]) -> u32 
 }
 
 /// What adding or changing things did to a folder's totals.
+@derive(Copy)
 struct Sum { disk: i64 = 0, len: i64 = 0, items: i64 = 0, missing: i64 = 0 }
 
 /// Adds the thing `found` to `folder`: a new entry, with its flags settled.

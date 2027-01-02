@@ -169,6 +169,19 @@ pub fn is_cloud(path: str) -> bool needs { std.os.Libc } {
     cloud
 }
 
+/// The flags that say what a thing is, from what the kernel said about it.
+/// A folder whose file flags have SF_DATALESS is kept in iCloud: it gets
+/// CLOUD, and the scanner never opens a folder with CLOUD.
+pub fn nature(is_dir: bool, is_link: bool, links: u64, file_flags: u32, mount: u32) -> u16 {
+    if is_dir {
+        if (file_flags & SF_DATALESS) != 0 { return DIR | CLOUD }
+        if (mount & MOUNT_POINT) != 0 { return DIR | AWAY }
+        return DIR
+    }
+    let flags: u16 = if is_link { LINK } else { 0 }
+    if links > 1 { flags | HARD } else { flags }
+}
+
 fn read_open_folder(dir: std.os.DirFd, disk_id: u64, mut buf: std.bytes.Bytes, mut listing: Listing) -> Outcome needs { std.os.Libc, walk.DarwinBulkSys } {
     let own = try { dir.borrow().fstat()? } catch { std.os.Errno { code } => return outcome_of(code) }
     if disk_id != 0 && std.sys.stat_dev(own) != disk_id { return .Away }
@@ -225,18 +238,8 @@ fn read_open_folder(dir: std.os.DirFd, disk_id: u64, mut buf: std.bytes.Bytes, m
                             found.flags |= UNREAD
                         }
                     }
-                    if kind is .Dir {
-                        found.flags |= DIR
-                        found.len = 0
-                        if (file_flags & SF_DATALESS) != 0 {
-                            found.flags |= CLOUD
-                        } else if (mnt_status & MOUNT_POINT) != 0 {
-                            found.flags |= AWAY
-                        }
-                    } else {
-                        if kind is .Symlink { found.flags |= LINK }
-                        if links > 1 { found.flags |= HARD }
-                    }
+                    found.flags |= nature(kind is .Dir, kind is .Symlink, links, file_flags, mnt_status)
+                    if kind is .Dir { found.len = 0 }
                     listing.names.push_bytes(raw[noff..noff + raw_len])
                     listing.found.push(found)
                 }
