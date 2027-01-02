@@ -2,7 +2,7 @@
 
 A walk through the code, in reading order, with the [Blood](https://github.com/anomalyco/blood) ideas each part uses. It is written for someone learning Blood: each section names the files to open and what to look for.
 
-There are two programs in one workspace. The Terminal tool is the package at the top of the repo. The window is a second package in `window/` that depends on the first.
+There are two programs in one workspace. The Terminal tool is the package at the top of the repo, with its files in two folders: `claude/` reads and searches sessions, and `terminal/` is the command. A subfolder with no `package.blood` of its own stays in its parent's package and namespace. The window is a second package in `window/` that depends on the first.
 
 This page covers the Terminal tool and the Claude side of the window. The Files side, which shows what takes the space on the disk, has its own page: [files.md](files.md).
 
@@ -19,14 +19,14 @@ This page covers the Terminal tool and the Claude side of the window. The Files 
 
 ## The Terminal tool
 
-Read the files at the top of the repo in this order. Each has a `*_tests.blood` beside it.
+Read these files in this order. Each has a `*_tests.blood` beside it.
 
-1. **`main.blood`**: the whole run in one function, `run`. Options, find files, search in parallel, add history, sort, filter, print. Start here.
-2. **`options.blood`**: turns command-line words into an `Options` struct. Shows `fails { BadUsage }`, `?`, and `catch`.
-3. **`transcript.blood`**: the only file that knows the shape of a session line. `parse_line` turns one JSON line into a `Message` with `Piece`s of text, or `.None` when there is nothing to search. All the "never searched" rules are here: `hides_message`, `INJECTED`, `strip_reminders`.
-4. **`match.blood`**: `find_word` (search ignoring case), `has_all_words`, and `snippet` (one safe line of context).
-5. **`scan.blood`**: walks `~/.claude/projects`, cuts files into 4 MB `Slice`s, and searches each slice. `search_line` is the hot path.
-6. **`output.blood`**: sorting, the `--repo`/`--since`/uuid filters, and the three printed lines.
+1. **`terminal/main.blood`**: the whole run in one function, `run`. Options, find files, search in parallel, add history, sort, filter, print. Start here.
+2. **`terminal/options.blood`**: turns command-line words into an `Options` struct. Shows `fails { BadUsage }`, `?`, and `catch`.
+3. **`claude/transcript.blood`**: the only file that knows the shape of a session line. `parse_line` turns one JSON line into a `Message` with `Piece`s of text, or `.None` when there is nothing to search. All the "never searched" rules are here: `hides_message`, `INJECTED`, `strip_reminders`.
+4. **`claude/match.blood`**: `find_word` (search ignoring case), `has_all_words`, and `snippet` (one safe line of context).
+5. **`claude/scan.blood`**: walks `~/.claude/projects`, cuts files into 4 MB `Slice`s, and searches each slice. `search_line` is the hot path.
+6. **`terminal/output.blood`**: sorting, the `--repo`/`--since`/uuid filters, and the three printed lines.
 
 ### How one search runs
 
@@ -62,14 +62,14 @@ Read the files at the top of the repo in this order. Each has a `*_tests.blood` 
 
 Everything is in `window/`. Read in this order.
 
-1. **`main.blood`, top to `main`**: `Msg`, `State`, and the loop. This is the whole design. The loop also carries the Files side's work, and the `Msg` cases marked "Files:" belong to it: [files.md](files.md) explains those.
-2. **`main.blood`, `on`**: what each message does to the state. It first takes what belongs to both sides, then lets the Files side take its messages when that side is shown (`on_files`), and the rest is the Claude side's.
-3. **`main.blood`, `draw_window` down to `draw_footer`**: what the state looks like on screen. The top line, the switch and the box, is shared. Below it one side or the other is drawn.
+1. **`state.blood`, then `main.blood`**: `Msg`, `State`, and the loop. This is the whole design. The loop also carries the Files side's work, and the `Msg` cases marked "Files:" belong to it: [files.md](files.md) explains those.
+2. **`actions.blood`, `on`**: what each message does to the state. It first takes what belongs to both sides, then lets the Files side take its messages when that side is shown (`on_files`), and the rest is the Claude side's.
+3. **`draw.blood`, `draw_window` down to `draw_footer`**, and **`search_box.blood`** for the words typed in the box: what the state looks like on screen. The top line, the switch and the box, is shared. Below it one side or the other is drawn.
 4. **`corpus.blood`**: `Library` reads the sessions into memory and keeps up with them, `Corpus.search` searches them.
 5. **`chart.blood`**: the numbers behind the chart. Short, and plain Blood with no `ui` in it.
 6. **`main_tests.blood`**, **`chart_tests.blood`** and **`filter_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
-7. **`bench.blood`** and **`shots.blood`**: timing on your real sessions, and pictures over made-up ones.
-8. **`files_view.blood`**, **`files_tests.blood`** and **`made_up.blood`**: the Files side.
+7. **`tools/bench.blood`** and **`tools/shots.blood`**: timing on your real sessions, and pictures over made-up ones.
+8. **`files_state.blood`**, **`files_draw.blood`**, **`files_tests.blood`** and **`made_up.blood`**: the Files side.
 
 ### Blood ideas in the window
 
@@ -113,7 +113,7 @@ On a Mac the window's own drawing reaches up under the title bar, where the clos
 
 ## The chart
 
-Read `window/chart.blood` for the numbers, then `draw_chart` in `window/main.blood` for the picture. `chart_tests.blood` shows both at work.
+Read `window/chart.blood` for the numbers, then `draw_chart` in `window/draw.blood` for the picture. `chart_tests.blood` shows both at work.
 
 **Counting is separate from drawing.** `Chart` is a struct of plain numbers. Two functions fill it:
 
@@ -246,7 +246,7 @@ Measured on an Apple Silicon laptop over a real history of about 25 session file
 
 Frames were drawn by the real renderer into memory, not to the screen. One known miss, measured before the filters were added: a made-up message of 370 KB took 21.9 ms to show first and 12.4 ms after.
 
-`window/bench.blood` prints these numbers for your own history. It prints numbers only, never any session text:
+`window/tools/bench.blood` prints these numbers for your own history. It prints numbers only, never any session text:
 
 ```sh
 blood run blood_search.window.bench.main

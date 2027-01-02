@@ -2,7 +2,7 @@ Package {
     name: "blood_search.window"
     version: "0.1.0"
     entry: "blood_search.window.main"
-    // The window itself never maps a file. The tests and bench.blood run the
+    // The window itself never maps a file. The tests and tools/bench.blood run the
     // Terminal tool's search beside it to compare, and that one uses mmap.
     ffi: Ffi {}
     deps: [

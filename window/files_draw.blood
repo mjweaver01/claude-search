@@ -1,0 +1,287 @@
+namespace blood_search.window
+
+// The Files side on screen: the path line, the buttons, the headings, the
+// rows and the footer, and the words they show.
+
+/// The Files side, under the bar with the switch and the box.
+pub fn draw_files(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    draw_trail(state, theme, mut v)
+    draw_file_chips(state, theme, mut v)
+    draw_headings(state, theme, mut v)
+    draw_file_rows(state, theme, mut v)
+    draw_files_footer(state, theme, mut v)
+}
+
+/// The keys of the Files side. They go right after the box, like the
+/// Claude side's, so they win over the box's own keys.
+pub fn files_keys(state: State, mut v: ui.View<Msg>) {
+    let page = std.num.max((state.files.view_h / FILE_ROW_H).to_i64() - 1, 1)
+    v.on_key(.Up, ui.Mods { cmd: true }, Msg.Up)
+    v.on_key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+    v.on_key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, Msg.CopyPath)
+    v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+    v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+    v.on_key(.PageUp, ui.Mods {}, Msg.Move { by: 0 - page })
+    v.on_key(.PageDown, ui.Mods {}, Msg.Move { by: page })
+    v.on_key(.Enter, ui.Mods {}, Msg.OpenRow)
+    v.on_key(.Escape, ui.Mods {}, Msg.Escape)
+}
+
+/// The path line: every folder from my home down to the current one. A
+/// click on one goes there.
+fn draw_trail(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let files = state.files
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let crumb = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_REGULAR), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.08)) })
+    let last = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let trail = files.lens.trail(files.tree)
+    v.row("trail", ui.Box { h: .Fixed { pt: 22.0 }, gap: 2.0, align: .Center, style: clipped }) { mut v =>
+        for i in 0..trail.len() {
+            let entry = trail[i]
+            let name = if entry == 0 { "Home" } else { files.tree.name(entry) }
+            let here = i + 1 == trail.len()
+            if i > 0 { v.text("sep $i", "›", muted) }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(5.0, 0.0), align: .Center, style: if here { last } else { crumb } }) { mut v =>
+                if !here { v.on_click(Msg.Go { entry }) }
+                v.text("name", name, if here { last } else { crumb })
+            }
+        }
+        if files.lens.asked.deep() { v.text("deep", "  everything below that matches", muted) }
+    }
+}
+
+/// The size and kind buttons. Like the Claude side's chips they hold no
+/// state: a size button writes `>1gb` in the box, and is lit when the box
+/// says so.
+fn draw_file_chips(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let files = state.files
+    let base = ui.Style { radius: 6.0, font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(theme.muted), border: .Some(theme.border), border_w: 1.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) }
+    let off = v.style(base)
+    let lit = v.style(ui.Style { color: .Some(theme.text), bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.14)), border: .Some(theme.muted), ..base })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let asked = files.lens.asked
+    let open_top = asked.under == std.u64.MAX
+    v.row("file chips", ui.Box { h: .Fixed { pt: FILTERS_H }, gap: 6.0, align: .Center, style: clipped }) { mut v =>
+        chip(mut v, "any", "Any size", if asked.over == 0 && open_top { lit } else { off }, Msg.OnlySize { word: "" })
+        chip(mut v, "100mb", "100 MB+", if asked.over == SIZE_100_MB && open_top { lit } else { off }, Msg.OnlySize { word: ">100mb" })
+        chip(mut v, "1gb", "1 GB+", if asked.over == SIZE_1_GB && open_top { lit } else { off }, Msg.OnlySize { word: ">1gb" })
+        v.spacer("between", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        chip(mut v, "all", "All", if files.lens.kind is .All { lit } else { off }, Msg.OnlyKind { kind: .All })
+        chip(mut v, "files", "Files", if files.lens.kind is .Files { lit } else { off }, Msg.OnlyKind { kind: .Files })
+        chip(mut v, "folders", "Folders", if files.lens.kind is .Folders { lit } else { off }, Msg.OnlyKind { kind: .Folders })
+        v.space()
+        if files.behind_button > 0 && !files.busy() {
+            chip(mut v, "held", "Read other apps' data: ${blood_search.files.count_text(files.behind_button)} folders, macOS may ask for each", off, Msg.ReadHeld)
+        }
+    }
+}
+
+/// The headings. A click sorts by that column, a second click turns the
+/// order round.
+fn draw_headings(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let quiet = v.style(ui.Style { radius: 5.0, color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    let sorted = v.style(ui.Style { radius: 5.0, color: .Some(theme.text), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.06)) })
+    v.row("headings", ui.Box { h: .Fixed { pt: 20.0 }, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+        heading(state, mut v, "Name", .Name, .Fill, quiet, sorted)
+        heading(state, mut v, "Size", .Size, .Fixed { pt: SIZE_W }, quiet, sorted)
+        heading(state, mut v, "Items", .Items, .Fixed { pt: ITEMS_W }, quiet, sorted)
+        heading(state, mut v, "Changed", .Changed, .Fixed { pt: CHANGED_W }, quiet, sorted)
+    }
+}
+
+fn heading(state: State, mut v: ui.View<Msg>, label: str, column: blood_search.files.Column, w: ui.Sizing, quiet: ui.StyleId, sorted: ui.StyleId) {
+    let lens = state.files.lens
+    let mine = lens.column == column
+    let style = if mine { sorted } else { quiet }
+    let justify: ui.Justify = if column is .Name { .Start } else { .End }
+    v.row(label, ui.Box { w, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify, style }) { mut v =>
+        v.on_click(Msg.SortBy { column })
+        v.text("label", heading_text(label, if mine { .Some(lens.flipped) } else { .None }), style)
+    }
+}
+
+/// "Size ▾" for the column that sorts, with the mark turned when the
+/// order is. `sorts` is none for the other columns, else whether the order
+/// is turned round.
+pub fn heading_text(label: str, sorts: Option<bool>) -> str {
+    let .Some(flipped) = sorts else { return label.clone() }
+    if flipped { "$label ▴" } else { "$label ▾" }
+}
+
+/// The rows. Only the ones on screen are declared.
+fn draw_file_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let files = state.files
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let strong = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let tag = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let row = ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
+    let resting = v.style(row)
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
+    let clipped = v.style(ui.Style { clip_children: true })
+    let at = files.list.shown()
+    if files.lens.rows.is_empty() {
+        v.col("no rows", ui.Box { h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.text("why", empty_text(files), muted)
+        }
+        return
+    }
+    v.list("files", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let entry = files.lens.rows[i]
+            let is_dir = files.tree.is_dir(entry)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: FILE_ROW_H }, pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: if i == files.selected { chosen } else { resting } }) { mut v =>
+                v.on_click(Msg.Pick { row: i })
+                // Text wraps when it runs out of room, so the name's line
+                // gets more room than it needs and its cell clips it.
+                v.row("name", ui.Box { h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, style: clipped }) { mut v =>
+                    v.row("line", ui.Box { w: .Fixed { pt: LINE_W }, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("name", shown_name(files.tree, entry), if is_dir { strong } else { plain })
+                        let note = tag_of(files.tree, entry)
+                        if !note.is_empty() { v.text("tag", note, tag) }
+                        let place = files.lens.where_is(files.tree, entry)
+                        if !place.is_empty() { v.text("where", place, muted) }
+                    }
+                }
+                cell(mut v, "size", size_cell(files.tree, entry), SIZE_W, plain)
+                cell(mut v, "items", if is_dir { blood_search.files.count_text(files.tree.entries[entry.to_u64()].items.to_u64()) } else { "" }, ITEMS_W, muted)
+                cell(mut v, "changed", changed_cell(files, entry), CHANGED_W, muted)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(Msg.Wheel { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// One cell of a row with its text at the right edge.
+fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify: .End }) { mut v =>
+        v.text("text", text, style)
+    }
+}
+
+/// A folder's name ends in "/", so folders and files tell apart at a glance.
+pub fn shown_name(tree: blood_search.files.Tree, entry: u32) -> str {
+    let name = tree.name(entry)
+    if tree.is_dir(entry) { "$name/" } else { name }
+}
+
+/// A word after the name for the things that are not plainly counted.
+pub fn tag_of(tree: blood_search.files.Tree, entry: u32) -> str {
+    if tree.has(entry, blood_search.files.CLOUD) { return "in iCloud" }
+    if tree.has(entry, blood_search.files.UNREAD) { return "not read" }
+    if tree.has(entry, blood_search.files.HELD) { return "waits for your OK" }
+    if tree.has(entry, blood_search.files.PENDING) { return "reading…" }
+    if tree.has(entry, blood_search.files.AWAY) { return "another disk" }
+    if tree.has(entry, blood_search.files.SHARED) { return "shared" }
+    if tree.has(entry, blood_search.files.LINK) { return "link" }
+    ""
+}
+
+/// The size column: the space on disk, "at least" when something inside
+/// was not read, and the length too when it tells a different story.
+pub fn size_cell(tree: blood_search.files.Tree, entry: u32) -> str {
+    let it = tree.entries[entry.to_u64()]
+    let things = if tree.is_dir(entry) { it.items.to_u64() } else { 1 }
+    let out = if tree.at_least(entry) && tree.is_dir(entry) { "at least " } else { "" }
+    out.push(blood_search.files.size_text(it.disk))
+    if blood_search.files.differs(it.disk, it.len, things) { out.push(" · ${blood_search.files.size_text(it.len)} long") }
+    out
+}
+
+/// "2026-12-30" on my clock for when the thing last changed.
+pub fn changed_cell(files: Files, entry: u32) -> str {
+    let when = files.tree.entries[entry.to_u64()].mtime.to_i64()
+    if when == 0 { return "" }
+    date_of(std.i64.div_floor(when + files.zone_s, 86400))
+}
+
+/// What the list says when it has no rows.
+pub fn empty_text(files: Files) -> str {
+    if files.lens.asked.deep() || !(files.lens.kind is .All) { return "Nothing matches." }
+    let here = files.lens.here
+    if files.tree.has(here, blood_search.files.PENDING) { return "Reading…" }
+    if files.tree.has(here, blood_search.files.UNREAD) { return "macOS did not let this folder be read." }
+    if files.tree.has(here, blood_search.files.HELD) { return "This folder waits for your OK." }
+    if files.tree.has(here, blood_search.files.CLOUD) { return "This folder is kept in iCloud. Listing it would download it, so it is not opened." }
+    if files.tree.has(here, blood_search.files.AWAY) { return "This folder is on another disk." }
+    "Nothing in here."
+}
+
+fn draw_files_footer(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let loud = v.style(ui.Style { color: .Some(theme.accent), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.row("footer", ui.Box { h: .Fixed { pt: FOOTER_H }, gap: 12.0, align: .Center, style: clipped }) { mut v =>
+        v.text("numbers", files_footer(state.files), muted)
+        v.space()
+        let said = files_notice(state)
+        if said.is_empty() {
+            v.text("why", files_hint(state.files), muted)
+        } else {
+            v.text("notice", said, loud)
+        }
+    }
+}
+
+/// The left of the footer: how many things, how much, how long it took,
+/// and how many folders were not read.
+pub fn files_footer(files: Files) -> str {
+    let tree = files.tree
+    let total = "${if tree.at_least(0) { "at least " } else { "" }}${blood_search.files.size_text(tree.entries[0].disk)}"
+    let items = "${blood_search.files.count_text(tree.entries[0].items.to_u64())} items"
+    if files.step is .Home && !files.renewing {
+        return "Reading… $items · $total so far"
+    }
+    let out = ""
+    if files.lens.asked.deep() {
+        let shown = files.lens.rows.len()
+        if files.lens.found > shown {
+            out.push("first ${blood_search.files.count_text(shown)} of ${blood_search.files.count_text(files.lens.found)} matches · ")
+        } else {
+            out.push("${blood_search.files.count_text(shown)} ${if shown == 1 { "match" } else { "matches" }} · ")
+        }
+    }
+    out.push("$items · $total · read in ${seconds(files.home_ns)} s")
+    if files.asked_ns > 0 { out.push(" + ${seconds(files.asked_ns)} s for the folders macOS asks about") }
+    if tree.refused > 0 { out.push(" · ${blood_search.files.count_text(tree.refused)} ${if tree.refused == 1 { "folder" } else { "folders" }} not read") }
+    if files.renewing { out.push(" · reading again…") }
+    out
+}
+
+/// The right of the footer when something needs saying.
+pub fn files_notice(state: State) -> str {
+    let files = state.files
+    if !files.lens.asked.problem.is_empty() { return files.lens.asked.problem.clone() }
+    if !state.notice.is_empty() { return state.notice.clone() }
+    if files.step is .Asking { return "Waiting for your OK: ${files.asking.label}" }
+    if files.silent { return "Still reading: macOS may be asking you about a folder" }
+    if files.stale && !files.busy() { return "Changes were missed: Cmd+R reads again" }
+    if !files.watching { return "Changes are not followed: Cmd+R reads again" }
+    ""
+}
+
+/// The right of the footer otherwise: the one line about Full Disk Access
+/// when folders were not read, else the keys.
+pub fn files_hint(files: Files) -> str {
+    if files.tree.refused > 0 && !files.busy() {
+        return "Folders not read need Full Disk Access: System Settings › Privacy & Security"
+    }
+    "Return opens · Cmd+Up goes up · Cmd+Return shows in Finder · Cmd+C copies the path"
+}
+
+/// How long after `then` it is at `now`, and 0 when the clock says before.
+fn since(now_ns: u64, then_ns: u64) -> u64 {
+    if now_ns > then_ns { now_ns - then_ns } else { 0 }
+}
+
+/// Nanoseconds as seconds with one decimal: 12940000000 is "12.9".
+pub fn seconds(ns: u64) -> str {
+    let tenths = ns / 100000000
+    "${tenths / 10}.${tenths % 10}"
+}

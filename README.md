@@ -35,7 +35,7 @@ Everything stays on your Mac. Nothing here uses the network, and the Files side 
 git clone https://github.com/mjweaver01/blood-search.git
 cd blood-search
 blood build --release -o ./blood-search    # the Terminal tool
-./make-app.sh                               # the window, as "Blood Search.app" in this folder
+./tools/make-app.sh                             # the window, as "Blood Search.app" in this folder
 ```
 
 The first build downloads Blood's `ui`, `walk` and `watch` packages and takes a minute or two. Nothing is installed outside this folder. To keep the app, drag `Blood Search.app` to Applications yourself.
@@ -92,7 +92,7 @@ macOS asks before it lets any app list Desktop, Documents, Downloads, iCloud Dri
 - A folder you refuse shows "not read" and is left out of the totals, which then say "at least".
 - Other apps' data is read last. If it raises more than one question, the rest waits behind a button.
 - Giving the app Full Disk Access in System Settings, under Privacy & Security, lets it read everything without questions. That is up to you, and the app works without it.
-- macOS remembers your answers for one build of the app. After `./make-app.sh` builds it again, it asks again.
+- macOS remembers your answers for one build of the app. After `./tools/make-app.sh` builds it again, it asks again.
 
 ### Changes on disk
 
@@ -202,13 +202,24 @@ Prompts you typed stay in `history.jsonl` after their session is deleted. Those 
 ```sh
 blood test                          # 150 tests, all on made-up sessions and made-up folders
 blood check && blood lint
-./files/check-du.sh                 # the scanner against du, on made-up folders
+./tools/check-du.sh                 # the scanner against du, on made-up folders
 blood run blood_search.window.bench.main            # Claude side: timings on your own sessions, numbers only
 blood run blood_search.window.bench.main -- --files # Files side: timings on a made-up million items
 blood run blood_search.window.shots.main -- OUT     # pictures of the window, all made up
 ```
 
-`workspace.blood` pins Blood 0.0.30 and lists four packages: this folder (the Terminal tool), `files/` (reading folders), `files/tool/` (a small program that prints one folder's totals) and `window/`.
+The folders:
+
+| Folder | What is in it |
+|---|---|
+| `claude/` | reading and searching Claude Code sessions |
+| `terminal/` | the `blood-search` command: its options and what it prints |
+| `files/` | reading folders and adding up their sizes, with no window in it |
+| `window/` | the app: state, actions, drawing, and both sides |
+| `tools/` | `make-app.sh` and `check-du.sh`; the timing and picture programs are in `window/tools/` |
+| `docs/` | how it works, and the pictures |
+
+`workspace.blood` pins Blood 0.0.30 and lists four packages: the top folder (`claude/` and `terminal/` together, which is the Terminal tool), `files/`, `files/tool/` (a small program that prints one folder's totals) and `window/`.
 
 On a made-up million items, the Files side draws new rows about 3 ms after a key. See [its timings](docs/files.md#timings), with the cases that miss.
 
@@ -228,13 +239,13 @@ On a real history of about 150 MB, the window reads everything in about 20 ms at
 - **Files: clones are counted in full**, and a refused folder is left out until you allow it and press Cmd+R.
 - **Files: only the home folder**, and nothing on other disks.
 
-- **Session format.** The rules for what counts as yours, Claude's, or injected text come from looking at Claude Code 2.1 session files. A new Claude Code version can add record types. The rules are all in `transcript.blood`.
+- **Session format.** The rules for what counts as yours, Claude's, or injected text come from looking at Claude Code 2.1 session files. A new Claude Code version can add record types. The rules are all in `claude/transcript.blood`.
 - **Case.** Case is ignored for ASCII letters only.
 - **Bad lines.** A line is counted as bad when it does not start with `{` and end with `}`, or when it has every search word but fails to parse. A broken line without the words is never parsed, so it is not counted.
 - **Memory.** On a 150 MB history the window holds about 90 MB once it is idle, with a peak near 270 MB at start. Most of both is the `ui` package's own drawing memory: a window with no sessions at all peaks the same. See [Memory](docs/how-it-works.md#memory).
 - **Looking for new sessions** costs a listing of the session folders every two seconds: about 0.3 ms each time on that history, and no drawing unless something changed.
 - **Filter words are not searchable.** A word that starts with `by:`, `repo:` or `since:` is always read as a filter.
-- **The app is not signed for sharing.** `make-app.sh` builds it for the Mac it runs on. Build it on each Mac that uses it.
+- **The app is not signed for sharing.** `tools/make-app.sh` builds it for the Mac it runs on. Build it on each Mac that uses it.
 - **Dark mode** is read from a preferences file. If macOS stops keeping the key there, the window opens light and Cmd+D still works.
 - **The chart** counts messages, not sessions, by your local date. The four coloured repos are the busiest overall, so a search that only matches small repos is all gray.
 

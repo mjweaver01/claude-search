@@ -1,16 +1,16 @@
 #!/bin/sh
-# Builds the window and wraps it in "Blood Search.app" in this folder, so it
+# Builds the window and wraps it in "Blood Search.app" at the top of the repo, so it
 # can be opened with a double-click. Nothing is installed anywhere else.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
-# Use `blood` from the PATH, or say where it is: BLOOD=/path/to/blood ./make-app.sh
+# Use `blood` from the PATH, or say where it is: BLOOD=/path/to/blood ./tools/make-app.sh
 BLOOD="${BLOOD:-$(command -v blood || true)}"
 for place in "$HOME/.blood/bin/blood" "$HOME/.local/blood/blood"; do
     if [ -z "$BLOOD" ] && [ -x "$place" ]; then BLOOD="$place"; fi
 done
 if [ -z "$BLOOD" ]; then
-    echo "blood was not found. Install Blood, or run: BLOOD=/path/to/blood ./make-app.sh" >&2
+    echo "blood was not found. Install Blood, or run: BLOOD=/path/to/blood ./tools/make-app.sh" >&2
     exit 1
 fi
 APP="Blood Search.app"

@@ -50,7 +50,7 @@ The reading is a package of its own, `files/`, that knows nothing about windows.
 3. **`files/scan.blood`**: many folders at once, on every core.
 4. **`files/keep.blood`**: the two background tasks, what the window asks them (`Ask`) and what they answer (`Note`).
 5. **`files/lens.blood`**: which rows to show for a folder, a search, a size, a kind and a sort order.
-6. **`window/files_view.blood`**: the Files side of the window: its state, its messages and its drawing.
+6. **`window/files_state.blood`** and **`window/files_draw.blood`**: the Files side of the window: its state and messages, and its drawing.
 7. **`window/main.blood`**: `main` starts the two tasks, and `carry` moves asks out and answers in on every turn.
 8. **`files/tool/main.blood`**: a small Terminal program that prints one folder's totals, used to check against `du`.
 
@@ -115,12 +115,12 @@ A change inside a folder that still waits for your OK is parked, and listed when
 
 macOS asks before it lets a program list Desktop, Documents, Downloads, iCloud Drive and other apps' data. Each question blocks the call that raised it until you answer. The app must never answer for you and never work around one, so it is built to wait politely:
 
-1. The first read holds those folders back (`gated_folders` in `files_view.blood`). Everything else shows first.
+1. The first read holds those folders back (`gated_folders` in `files_state.blood`). Everything else shows first.
 2. Then they are read through the gate, one at a time, and the footer says which: "Waiting for your OK: Documents". The window stays live the whole time, and closing it ends the program at once (`std.os.exit` after the loop in `main`), even with a question still open.
 3. Other apps' data (`~/Library/Containers` and `Group Containers`) goes last and is read with care: after two long waits, which is what a question looks like, the rest is left held and put behind a button that says macOS may ask for each.
 4. A folder you refuse shows "not read", and everything above it says "at least". One line in the footer says that Full Disk Access would let them be read. That is your choice in System Settings. The app never opens that page and works without it.
 
-The sentences macOS shows in each question are in `make-app.sh`, which writes them into the app's `Info.plist`. macOS remembers your answers for a build of the app. A rebuilt app is a new program to macOS, so it asks again.
+The sentences macOS shows in each question are in `tools/make-app.sh`, which writes them into the app's `Info.plist`. macOS remembers your answers for a build of the app. A rebuilt app is a new program to macOS, so it asks again.
 
 If the first read goes silent for three seconds, a folder that is not on the list may have raised a question. The footer says "Still reading: macOS may be asking you about a folder". That read waits on one thread while the others go on.
 
@@ -142,7 +142,7 @@ That kept order goes stale when the disk changes. Sorting a million things takes
 
 ## The window
 
-`Files` in `files_view.blood` is everything the Files side remembers: the tree, the lens, the list and selection, where the reading is (`Step`), and work it wants done. Like the Claude side, its `on_files` changes the state for one message and does nothing else: it cannot read a disk, open a file or send on a channel, because it is given no service that can. It leaves notes: asks in `to_keeper` and `to_gate`, a path in `open` or `reveal`.
+`Files` in `files_state.blood` is everything the Files side remembers: the tree, the lens, the list and selection, where the reading is (`Step`), and work it wants done. Like the Claude side, its `on_files` changes the state for one message and does nothing else: it cannot read a disk, open a file or send on a channel, because it is given no service that can. It leaves notes: asks in `to_keeper` and `to_gate`, a path in `open` or `reveal`.
 
 The main loop does that work between turns:
 
@@ -162,8 +162,8 @@ The main loop does that work between turns:
 ## Checking against du
 
 ```sh
-./files/check-du.sh               # made-up trees in a temporary folder
-./files/check-du.sh SOME_FOLDER   # and a folder of yours, numbers only
+./tools/check-du.sh               # made-up trees in a temporary folder
+./tools/check-du.sh SOME_FOLDER   # and a folder of yours, numbers only
 ```
 
 The script builds `files/tool`, makes trees with hard links, a link that loops, a sparse file, a folder that cannot be read, names in emoji and two thousand small files, and compares:

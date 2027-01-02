@@ -1,0 +1,89 @@
+namespace blood_search.window
+
+// The search box of the Claude side: its text split into words and
+// filters, and the chips that write filters into it.
+
+/// What the box asks for: the words to find, the filters, and what was
+/// wrong with a filter, if anything.
+pub struct Asked { words: Vec<str> = [], filter: Filter = Filter {}, problem: str = "" }
+
+/// The filter words. Each is the Terminal tool's switch of the same name.
+const FILTER_WORDS: [str; 3] = ["by:", "repo:", "since:"]
+
+/// Splits the box into words and filters. `by:me`, `by:claude`,
+/// `repo:NAME` and `since:2026-12-31` are filters; every other word must be
+/// found in the text.
+pub fn read_query(query: str) -> Asked {
+    let asked = Asked {}
+    for word in blood_search.lower_words([query.clone()]) {
+        if word.starts_with("by:") {
+            match word["by:".len()..word.len()] {
+                "me" => asked.filter.who = .Some(.Me),
+                "claude" => asked.filter.who = .Some(.Claude),
+                _ => asked.problem = "by: wants me or claude",
+            }
+        } else if word.starts_with("repo:") {
+            asked.filter.repo = word["repo:".len()..word.len()].clone()
+        } else if word.starts_with("since:") {
+            let date = try std.time.parse_date(word["since:".len()..word.len()])
+            match date {
+                .Ok(day) => asked.filter.since = .Some(std.time.days_from_civil(day)),
+                .Err(_) => asked.problem = "since: wants a date like 2026-12-31",
+            }
+        } else {
+            asked.words.push(word.clone())
+        }
+    }
+    asked
+}
+
+fn is_filter(word: str, prefix: str) -> bool {
+    std.text.ascii_lower_str(word).starts_with(prefix)
+}
+
+/// The box's text with the filter `prefix` + `value` switched: taken out
+/// when it was there, else put in, in place of any other filter of that
+/// kind. Filters go in front and the words keep their order, so the cursor,
+/// which the field leaves at the end, is where typing goes on.
+pub fn toggled(query: str, prefix: str, value: str) -> str {
+    let token = "$prefix$value"
+    let had = false
+    let out = ""
+    for word in query.split(" ") {
+        if word.is_empty() { continue }
+        if is_filter(word, prefix) {
+            if std.text.ascii_lower_str(word) == token { had = true }
+            continue
+        }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if had { return out }
+    "$token $out"
+}
+
+fn is_any_filter(word: str) -> bool {
+    for prefix in FILTER_WORDS {
+        if is_filter(word, prefix) { return true }
+    }
+    false
+}
+
+/// The box's text with every filter taken out.
+pub fn without_filters(query: str) -> str {
+    let out = ""
+    for word in query.split(" ") {
+        if word.is_empty() || is_any_filter(word) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// The word a click on a repo in the legend puts after `repo:`. A filter
+/// is one word, so a name with a space in it is cut at the space: `repo:`
+/// matches part of a name, and that part still finds it.
+pub fn repo_word(move name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    lower[0..(lower.find(" ") ?? lower.len())].clone()
+}

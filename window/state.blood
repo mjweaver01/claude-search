@@ -1,0 +1,219 @@
+namespace blood_search.window
+
+// What the window remembers and what can happen to it.
+//   Msg    everything that can happen to the window
+//   State  what it remembers between frames
+// The sizes and colours used by the drawing are here too.
+
+/// The height of one result row, in points.
+pub const ROW_H: f32 = 46.0
+
+/// The window's size when it opens, and the width of the results on the left.
+const WINDOW_W: f32 = 1100.0
+const WINDOW_H: f32 = 680.0
+const RESULTS_W: f32 = 460.0
+
+/// The width of the Files / Claude switch left of the box.
+const SWITCH_W: f32 = 150.0
+
+/// Everything above and below the list: 12 padding, the 34 box, two gaps of
+/// 8, the 16 footer, 12 padding. The list's height is the window's less this:
+/// `LIST_H` when the window opens.
+const CHROME_H: f32 = 218.0
+const FOOTER_H: f32 = 16.0
+const LIST_H: f32 = 462.0
+
+/// How often the window looks for new and changed sessions, in nanoseconds.
+const LOOK_NS: u64 = 2000000000
+
+/// How often the window takes in what the Files side read, in
+/// milliseconds, while a read runs, and for how long each time at most.
+const FILES_TICK_MS: i64 = 50
+const FILES_TAKE_NS: u64 = 8000000
+
+/// While a read runs, the rows are worked out again this often, in
+/// nanoseconds.
+const SHOW_NS: u64 = 250000000
+
+/// How many folders' listings may wait for the window before the readers
+/// wait for the window.
+const NOTES_WAITING: u64 = 4096
+
+/// How long the watcher gathers changes on disk before it reports them.
+const GATHER_MS: u64 = 1000
+
+/// The line of filter chips under the search box.
+const FILTERS_H: f32 = 22.0
+
+/// The chart strip: a line of legend, the bars, and a line of dates.
+const CHART_HEAD_H: f32 = 16.0
+pub const PLOT_H: f32 = 56.0
+const CHART_AXIS_H: f32 = 11.0
+const MIN_W: f32 = 760.0
+const MIN_H: f32 = 420.0
+
+/// Room for every node in one frame: the bars alone can be 92 columns of
+/// up to eight nodes each.
+pub const NODES: u64 = 2048
+
+/// Colours for the four busiest repos, then gray for the rest. These come
+/// as a set checked for colour-blind readers, each mode against its own
+/// background, so the order matters: do not shuffle them.
+const INK_LIGHT: [u32; 5] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0x8e8e96]
+const INK_DARK: [u32; 5] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0x71717a]
+
+/// Wider than any one-line snippet, so the pieces of a row's line never wrap.
+const LINE_W: f32 = 4000.0
+
+@derive(Copy, Eq, Show)
+pub enum Win { Main }
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The window is open: put the cursor in the box and read the sessions.
+    Started,
+    /// The text in the box changed.
+    Typed { text: str },
+    /// The wheel or trackpad moved over the results.
+    Wheel { dy: f32 },
+    /// The window has a new height.
+    Resized { height: f32 },
+    /// Up, Down, Page Up or Page Down: move the selection by this many rows.
+    Move { by: i64 },
+    /// A click on a row.
+    Pick { row: u64 },
+    /// Return: copy the command that resumes the selected session.
+    Copy,
+    /// The main loop tried to put the command on the clipboard.
+    Copied { ok: bool },
+    /// Escape: clear the box, or close the window when the box is empty.
+    Escape,
+    /// Cmd+R: read the sessions again.
+    Reload,
+    /// The main loop finished reading the sessions.
+    Loaded { took_ns: u64 },
+    /// The pointer is over this bar of the chart, or over none (-1).
+    Hover { bar: i64 },
+    /// A click on a bar of the chart.
+    Bar { bar: u64 },
+    /// The main loop looked up whether the Mac is in dark mode.
+    System { dark: bool },
+    /// Cmd+D: switch between light and dark by hand.
+    FlipTheme,
+    /// Look for new and changed sessions now, without waiting for the
+    /// main loop's next look.
+    Look,
+    /// The main loop read what was new. `anchor` names the result that was
+    /// selected before, so it can be found again.
+    Refreshed { anchor: Anchor },
+    /// The main loop looked up today's date, as a day counted from 1970.
+    Today { day: i64 },
+    /// A click on a filter chip: put `prefix` + `value` in the box, or take
+    /// it out when it is there already.
+    Toggle { prefix: str, value: str },
+    /// A click on "Clear filters".
+    ClearFilters,
+    /// The main loop measured how far the Mac's title bar reaches down
+    /// into the window. It is 0 in full screen.
+    Titlebar { top: f32 },
+    /// Cmd+1 and Cmd+2, or a click on the switch: show the Files side or
+    /// the Claude side.
+    Side { files: bool },
+    /// The Files timer while something is being read. It only gives the
+    /// main loop a turn, and the loop takes in what was read.
+    Tick,
+    /// The main loop took in what was read: work the rows out again.
+    Grew,
+    /// Files: Return on the selected row.
+    OpenRow,
+    /// Files: Cmd+Up, out of the current folder.
+    Up,
+    /// Files: a click on a folder of the path line.
+    Go { entry: u32 },
+    /// Files: a click on a column's heading.
+    SortBy { column: blood_search.files.Column },
+    /// Files: the All, Files and Folders buttons.
+    OnlyKind { kind: blood_search.files.Kind },
+    /// Files: a size button. `word` is what it writes in the box, as `>1gb`.
+    OnlySize { word: str },
+    /// Files: Cmd+Return, show the selected thing in Finder.
+    Reveal,
+    /// Files: Cmd+C, copy the selected thing's path.
+    CopyPath,
+    /// Files: the button that reads other apps' data.
+    ReadHeld,
+    /// The main loop tried to open a file or show it in Finder.
+    Opened { problem: str },
+}
+
+pub struct State {
+    claude_dir: str,
+    corpus: Corpus = Corpus {},
+    /// False until the sessions have been read once.
+    ready: bool = false,
+    load_ns: u64 = 0,
+    query: str = "",
+    words: Vec<str> = [],
+    hits: Vec<Match> = [],
+    /// Which result is selected: an index into `hits`.
+    selected: u64 = 0,
+    list: ui.VList,
+    view_h: f32 = LIST_H,
+    search_ns: u64 = 0,
+    /// A short message for the footer, such as "Copied".
+    notice: str = "",
+    /// Work for the main loop, the only place that touches files and the
+    /// clipboard: read the sessions again, and copy this text if not empty.
+    reload: bool = false,
+    copy: str = "",
+    /// More work for the main loop: look for new and changed sessions now.
+    /// The loop also looks by itself every two seconds.
+    look: bool = false,
+    /// The filters read out of the box, and what was wrong with them.
+    filter: Filter = Filter {},
+    problem: str = "",
+    /// Today as a day counted from 1970, or 0 before the main loop said.
+    today: i64 = 0,
+    /// The numbers for the chart, counted again on each key.
+    chart: Chart = Chart {},
+    /// The bar under the pointer, or -1.
+    hover: i64 = -1,
+    dark: bool = true,
+    /// The height of the Mac's title bar, which lies over the top of the
+    /// window with the close, minimise and zoom dots in it. Everything drawn
+    /// starts below it.
+    titlebar: f32 = 0.0,
+    /// The window's height, as last told by `Resized`.
+    window_h: f32 = WINDOW_H,
+    /// The size the window opens at.
+    open_w: f32 = WINDOW_W,
+    open_h: f32 = WINDOW_H,
+    /// True once Cmd+D chose a mode: the Mac's setting no longer changes it.
+    pinned: bool = false,
+    /// Which side is shown, and everything the Files side remembers
+    /// (files_state.blood).
+    on_files: bool = true,
+    files: Files,
+}
+
+pub fn State.new(move claude_dir: str) -> State {
+    State.at(move claude_dir, "/")
+}
+
+/// The same, with my home folder for the Files side.
+pub fn State.at(move claude_dir: str, move home: str) -> State {
+    State { claude_dir, list: list_of(0, LIST_H), files: Files.new(move home) }
+}
+
+/// The selected result, when there is one.
+pub fn State.chosen(state: State) -> Option<Match> {
+    if state.selected < state.hits.len() { .Some(state.hits[state.selected]) } else { .None }
+}
+
+/// A list of `count` rows of the same height. `ui.VList` wants heights in
+/// 1/64 of a point, which is what `ui.engine.units` gives.
+fn list_of(count: u64, view_h: f32) -> ui.VList {
+    let heights: Vec<i64> = [ui.engine.units(ROW_H) for _ in 0..count]
+    let heads: Vec<bool> = [false for _ in 0..count]
+    ui.VList.from(count, 0, heights, heads, view_h, ROW_H * 4.0)
+}

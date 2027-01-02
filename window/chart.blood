@@ -2,7 +2,7 @@ namespace blood_search.window
 
 // The numbers behind the chart strip: matches over time, one bar per day,
 // week or longer, each bar split by repo. Only counting happens here. The
-// drawing is `draw_chart` in main.blood.
+// drawing is `draw_chart` in draw.blood.
 
 /// The four repos with the most messages get a colour each. Every other repo
 /// is counted together as "other", which is series 4.

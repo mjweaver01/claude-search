@@ -3,8 +3,8 @@
 # folders you name. It only lists: nothing is opened, changed or deleted
 # outside the temporary folder it makes for itself.
 #
-#   files/check-du.sh               the made-up trees
-#   files/check-du.sh ~/some/folder the made-up trees, then that folder
+#   tools/check-du.sh               the made-up trees
+#   tools/check-du.sh ~/some/folder the made-up trees, then that folder
 #
 # Three numbers are compared for each tree:
 #   disk     with `du -sk`: space on disk, each hard-linked file once
