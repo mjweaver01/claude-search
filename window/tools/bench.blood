@@ -108,9 +108,12 @@ fn frames(home: str, times: u64)
 /// What gets typed on the Files side, one key at a time.
 const FILES_TYPED: str = "meadow report 2024 pdf >1mb"
 
+/// What gets typed with files and sessions listed together.
+const BOTH_TYPED: str = "json"
+
 /// The Files side on `count` made-up items: from a key to the frame that
 /// shows its rows.
-fn files_frames(count: u64) needs { ui.WindowHost, std.sys.Stdio } {
+fn files_frames(count: u64) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
     let runner = ui.app.Runner.open_headless<blood_search.window.Win, blood_search.window.Msg>()
     defer runner.close()
     runner.set_quit_policy(.Explicit)
@@ -179,6 +182,36 @@ fn files_frames(count: u64) needs { ui.WindowHost, std.sys.Stdio } {
         idle.add(step(mut runner, mut state, .Grew))
     }
     say("  20 changes on disk taken in with a folder showing: ${idle.show()}")
+    // The list of both: the same tree and 20,000 made-up messages.
+    state.corpus = blood_search.window.shots.made_up(20000)
+    let _ = step(mut runner, mut state, .Loaded { took_ns: 0 })
+    let _ = step(mut runner, mut state, .Side { side: .All })
+    let both_first = step(mut runner, mut state, .Typed { text: "j" })
+    say("  both: the first key (sorts the items by date once): ${blood_search.window.millis(both_first)} ms")
+    let both = Spread {}
+    for end in 1..=BOTH_TYPED.len() {
+        both.add(step(mut runner, mut state, .Typed { text: BOTH_TYPED[0..end].clone() }))
+    }
+    for cut in 1..BOTH_TYPED.len() {
+        both.add(step(mut runner, mut state, .Typed { text: BOTH_TYPED[0..BOTH_TYPED.len() - cut].clone() }))
+    }
+    let _ = step(mut runner, mut state, .Typed { text: BOTH_TYPED })
+    say("  both: typing ${BOTH_TYPED.len()} keys and erasing them, key to drawn frame (${state.all.files_found} files and ${state.all.sessions_found} in sessions for the last): ${both.show()}")
+    let both_down = Spread {}
+    for _ in 0..300 { both_down.add(step(mut runner, mut state, .Move { by: 1 })) }
+    say("  both: holding Down for 300 rows of ${state.all.rows.len()}: ${both_down.show()}")
+    // 2,000 lines found inside files arrive, 100 at a time.
+    let _ = step(mut runner, mut state, .Typed { text: "$BOTH_TYPED text:on" })
+    let _ = state.texts.step(state.files, state.texts.due_ns)
+    let arrive = Spread {}
+    for batch in 0..20 {
+        for i in 0..100 {
+            let line = blood_search.files.TextLine { line_no: 1, lines: 1, before: "made-up ", word: "json", after: " line" }
+            let _ = state.texts.take(blood_search.files.TextNote.Line { id: state.texts.id, entry: (1 + batch * 100 + i).to_u32(), line })
+        }
+        arrive.add(step(mut runner, mut state, .TextGrew))
+    }
+    say("  both: 2,000 lines found inside files taken in, 100 at a time: ${arrive.show()}")
 }
 
 /// Hands one message to `on`, draws, and says how long both took.

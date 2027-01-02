@@ -211,22 +211,35 @@ pub fn Lens.refresh(mut lens: Lens, tree: Tree) {
     if lens.asked.deep() { lens.search(tree) } else { lens.list_folder(tree) }
 }
 
-/// True when `e` passes the Files / Folders choice and the sizes.
-fn Lens.lets(lens: Lens, entry: Entry) -> bool {
+/// What an entry has to pass, worked out once for a search and not once
+/// for each of a million entries.
+@derive(Copy)
+struct Pass { no_folders: bool, no_files: bool, since: u32, over: u64, under: u64 }
+
+fn Lens.pass(lens: Lens) -> Pass {
+    Pass {
+        no_folders: lens.kind is .Files || lens.asked.kind is .Files,
+        no_files: lens.kind is .Folders || lens.asked.kind is .Folders,
+        since: lens.asked.since,
+        over: lens.asked.over,
+        under: lens.asked.under,
+    }
+}
+
+/// True when `entry` passes the Files / Folders choice, the date and the sizes.
+fn lets(pass: Pass, entry: Entry) -> bool {
     if (entry.flags & DEAD) != 0 { return false }
-    let is_dir = (entry.flags & DIR) != 0
-    if (lens.kind is .Files || lens.asked.kind is .Files) && is_dir { return false }
-    if (lens.kind is .Folders || lens.asked.kind is .Folders) && !is_dir { return false }
-    if entry.mtime < lens.asked.since { return false }
-    entry.disk >= lens.asked.over && entry.disk <= lens.asked.under
+    if (entry.flags & DIR) != 0 { if pass.no_folders { return false } } else if pass.no_files { return false }
+    entry.mtime >= pass.since && entry.disk >= pass.over && entry.disk <= pass.under
 }
 
 /// An empty box: what is in the current folder.
 fn Lens.list_folder(mut lens: Lens, tree: Tree) {
     lens.rows.clear()
+    let pass = lens.pass()
     let at = tree.entries[lens.here.to_u64()].child
     while at != NONE {
-        if lens.lets(tree.entries[at.to_u64()]) { lens.rows.push(at) }
+        if lets(pass, tree.entries[at.to_u64()]) { lens.rows.push(at) }
         at = tree.entries[at.to_u64()].next
     }
     lens.found = lens.rows.len()
@@ -250,11 +263,12 @@ fn Lens.search(mut lens: Lens, tree: Tree) {
     let placed = !lens.asked.within.is_empty()
     if placed { lens.mark_place(tree) }
     let found: u64 = 0
+    let pass = lens.pass()
     let words = lens.asked.words
     if words.is_empty() {
         // Filters only: every entry is a candidate.
         for e in 1..count {
-            if !lens.lets(tree.entries[e]) { continue }
+            if !lets(pass, tree.entries[e]) { continue }
             if !whole_tree && !bit(lens.scope, e) { continue }
             if placed && !bit(lens.place, e) { continue }
             set_bit(mut lens.hits, e)
@@ -278,7 +292,7 @@ fn Lens.search(mut lens: Lens, tree: Tree) {
             let to = tree.name_at[e + 1].to_u64()
             // A find that runs over the end of one name into the next is
             // not in either: look again from the next name.
-            if at + words[key].len() <= to && lens.lets(tree.entries[e]) && (whole_tree || bit(lens.scope, e)) && (!placed || bit(lens.place, e)) && has_others(names, from, to, words, key) {
+            if at + words[key].len() <= to && lets(pass, tree.entries[e]) && (whole_tree || bit(lens.scope, e)) && (!placed || bit(lens.place, e)) && has_others(names, from, to, words, key) {
                 set_bit(mut lens.hits, e)
                 found += 1
                 at = to

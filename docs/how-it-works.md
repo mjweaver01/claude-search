@@ -63,13 +63,14 @@ Read these files in this order. Each has a `*_tests.blood` beside it.
 Everything is in `window/`. Read in this order.
 
 1. **`state.blood`, then `main.blood`**: `Msg`, `State`, and the loop. This is the whole design. The loop also carries the Files side's work, and the `Msg` cases marked "Files:" belong to it: [files.md](files.md) explains those.
-2. **`actions.blood`, `on`**: what each message does to the state. It first takes what belongs to both sides, then lets the Files side take its messages when that side is shown (`on_files`), and the rest is the Claude side's.
+2. **`actions.blood`, `on`**: what each message does to the state. It first takes what belongs to every side (the switch, the one search box and the buttons that write into it), then lets the shown side take its messages (`on_files`, or `on_all` for the list of both), and the rest is the Claude side's. How the one box feeds both searches is in [files.md](files.md#one-box-two-searches).
 3. **`draw.blood`, `draw_window` down to `draw_footer`**, and **`search_box.blood`** for the words typed in the box: what the state looks like on screen. The top line, the switch and the box, is shared. Below it one side or the other is drawn.
 4. **`corpus.blood`**: `Library` reads the sessions into memory and keeps up with them, `Corpus.search` searches them.
 5. **`chart.blood`**: the numbers behind the chart. Short, and plain Blood with no `ui` in it.
 6. **`main_tests.blood`**, **`chart_tests.blood`** and **`filter_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
 7. **`tools/bench.blood`** and **`tools/shots.blood`**: timing on your real sessions, and pictures over made-up ones.
 8. **`files_state.blood`**, **`files_draw.blood`**, **`files_tests.blood`** and **`made_up.blood`**: the Files side.
+9. **`all.blood`**, **`text.blood`** and **`all_tests.blood`**: the list of files and sessions together, and the lines found inside files.
 
 ### Blood ideas in the window
 
@@ -190,7 +191,7 @@ The first version used `sh.every("look", ...)`, a timer that sends a message. Ev
 
 ## Filters
 
-**The box is the only place a filter lives.** `read_query` splits the box's text into words to find and a `Filter { who, repo, since }`. There is no second copy of the filters in the state that could disagree with the box.
+**The box is the only place a filter lives.** `split_box` first takes out what only the files search understands (a size, `type:`, `text:on`) and turns `in:NAME` into `repo:NAME`. `read_query` splits the rest into words to find and a `Filter { who, repo, since }`. There is no second copy of the filters in the state that could disagree with the box.
 
 **A chip is a function and a message.** `chip(mut v, key, label, style, move msg)` declares a small rounded row with `v.on_click(move msg)` in it. A click sends `Msg.Toggle { prefix, value }`. `on` calls `toggled`, a plain function from text to text, which puts `by:me` at the front of the box or takes it out. Then it searches, and the next `draw` lights the chip because `state.filter.who` says so. Blood closures cannot be stored, so this is how a button is made: the thing that outlives the frame is the message.
 

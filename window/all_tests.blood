@@ -245,7 +245,7 @@ test "turning the reading on from the Files side shows the list of both" {
 /// reader task, its channels and `carry_texts`, with no window. Returns
 /// the matching lines, sorted.
 fn live_texts(root: str, box: str) -> Vec<str>
-    needs { std.sys.Clock, std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks }
+    needs { std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks }
 {
     let fake = Fake { state: State.at("/made-up", root.clone()), scene: ui.Scene.open<Msg>(NODES, 1100.0, 680.0), shell: ui.FakeShell {} }
     fake.state.files.tree = blood_search.files.scan_all(root, [])

@@ -12,6 +12,8 @@ The Files side of the window shows what takes the space under your home folder: 
 - [Permission questions](#permission-questions)
 - [Which rows to show](#which-rows-to-show)
 - [The window](#the-window)
+- [One box, two searches](#one-box-two-searches)
+- [Text inside files](#text-inside-files)
 - [Blood ideas in this code](#blood-ideas-in-this-code)
 - [Checking against du](#checking-against-du)
 - [Testing without a window or a disk](#testing-without-a-window-or-a-disk)
@@ -52,7 +54,9 @@ The reading is a package of its own, `files/`, that knows nothing about windows.
 5. **`files/lens.blood`**: which rows to show for a folder, a search, a size, a kind and a sort order.
 6. **`window/files_state.blood`** and **`window/files_draw.blood`**: the Files side of the window: its state and messages, and its drawing.
 7. **`window/main.blood`**: `main` starts the two tasks, and `carry` moves asks out and answers in on every turn.
-8. **`files/tool/main.blood`**: a small Terminal program that prints one folder's totals, used to check against `du`.
+8. **`window/search_box.blood`, `split_box`** and **`window/all.blood`**: the one box, cut into what each search understands, and the list of files and sessions together.
+9. **`files/text.blood`** and **`window/text.blood`**: reading inside files, and the window's side of it.
+10. **`files/tool/main.blood`**: a small Terminal program that prints one folder's totals, used to check against `du`.
 
 ## One folder, one call
 
@@ -149,6 +153,50 @@ The main loop does that work between turns:
 - `carry` takes notes from the channel into the tree for at most 8 ms, then sends the asks. While a read runs, a timer (`Shell.every`, 50 ms) gives the loop its turns, and the rows are worked out again four times a second. At rest there is no timer, and the loop comes round once a second.
 - `open_out` opens a file by running `/usr/bin/open` with the path as one argument. No shell reads the path, so a name with spaces, quotes or `$(...)` in it is only a name. Cmd+Return calls `ui.desktop.reveal_file`.
 
+## One box, two searches
+
+The window has one search box and three sides: Files, Claude and Both. The two searches were written apart and know nothing of each other: `Lens` searches names in the tree, and `Corpus.search` searches the text of sessions (see [how-it-works.md](how-it-works.md)). Neither was changed to make the list of both. Three small pieces sit on top.
+
+**`split_box`** (`window/search_box.blood`) cuts the box's text into a query for each search, word by word:
+
+- a plain word goes to both;
+- a size (`>1gb`) goes to the files search only, and marks that no session can pass;
+- `by:` and `repo:` go to the Claude search only, and mark that no file can pass;
+- `since:` goes to both, since both know dates;
+- `in:NAME` goes to the files search as it is, and to the Claude search as `repo:NAME`;
+- `text:on` goes to neither: it turns on the reading inside files.
+
+`set_box` in `actions.blood` is the one place the box changes. It stores the two queries and works out the shown side again.
+
+**`mix`** (`window/all.blood`) puts the two results into one list. The files search leaves at most 10,000 entry numbers in `lens.rows`, the Claude search leaves its matches in `state.hits`, both already sorted. Sorted by date, `mix` merges them like two sorted piles of cards: look at the top of each, take the newer. Sorted by name or size, which a session does not have, the files come first and the sessions after.
+
+A row of the list is a `Mixed`: which kind it is, and a number that means the entry in the tree, the index of the match, or the index of a line found inside a file. Nothing is copied into the list, so making it again costs almost nothing, and it is made again on every key.
+
+**Each kind keeps its own Return.** `on_all` looks at the selected row's kind and leaves the same note the other sides would: a path in `files.open`, a resume command in `state.copy`, or, for a folder, a switch to the Files side with that folder as the current one. Messages it does not know (a click on a heading, on the path line) it hands on to `on_files`, which is why `on_all` returns `Option<Msg>`: the message comes back out when it was not used.
+
+## Text inside files
+
+Everything above reads names, sizes and dates. `files/text.blood` is the one file that opens a file and reads what is in it, and nothing calls it until `text:on` is in the box.
+
+**Which files.** `Tree.texts` walks the tree from the current folder with a stack of entry numbers, and picks a file when:
+
+- its name ends like code or notes (`is_text_name`), and not like something a program wrote (`package-lock.json`, `.min.js`);
+- it is at most 2 MB and not empty;
+- its name does not look like a secret (`holds_secrets`: `.env`, `id_rsa`, `.pem`, and any name with `secret`, `password`, `credential` or `token` in it);
+- it is not a link.
+
+A folder the rules skip (`skipped_folder`) is not gone into at all, so nothing in it is even looked at: `node_modules`, `.git`, build output, `.ssh` and its like, apps, photo libraries, and `Library` at the top. The walk can stop anywhere and go on later, so the window walks 50,000 entries a turn and never stalls on a big tree.
+
+**One file.** `search_file` first asks about the file without opening it (`fstatat` with `AT_SYMLINK_NOFOLLOW`), because it may have changed since it was listed. It is left alone when it is no longer an ordinary file, has grown past 2 MB, or has the `SF_DATALESS` flag: its contents are in iCloud and opening it would download them. The process-wide setting from [the rules for sizes](#icloud-never-open-a-dataless-folder) is the second guard. Then the file is mapped read-only (`std.os.mmap_ro`), searched, and unmapped.
+
+**One search.** `search_text` gives up on a file with a zero byte in its first 8 KB: that is a picture or a database with a text ending. Then it does what the names search does: make a lower-case copy, find the longest word with the exact search, and check the other words on that line only. It counts every matching line and keeps the first, cut to 60 bytes before the word and 140 after, on whole characters.
+
+**The task.** `read_texts` is a third task beside the window, with a channel in each direction. The window hands it a `TextAsk`: an id, the words, and 64 files. It answers with a `TextNote.Line` for each file that matches and one `Done`. Before each file it looks for a newer ask (`try_recv`), and when there is one it drops the files it still holds. So a new key costs at most the one file being read.
+
+**The window's side** is `Texts` in `window/text.blood`. `Texts.step` runs on every turn of the main loop: a quarter of a second after the last key it starts the walk, picks 64 files, and sends one ask. Only when the reader has answered does the next ask go out. Every change of the box raises the id, and `Texts.take` drops an answer that carries an old one, the same idea as the epochs above. The rows are listed after everything found by name (`mix`).
+
+The walk starts over when the box changes, when you go into another folder, when Cmd+R makes a new tree, and once more when a read that was still running when it started has finished.
+
 ## Blood ideas in this code
 
 - **A function says what it needs.** `list_folder` `needs { std.os.Libc, walk.DarwinBulkSys }`; `Lens.refresh` needs nothing and so cannot touch the disk. `main` decides which services exist with `provide`.
@@ -175,12 +223,14 @@ The script builds `files/tool`, makes trees with hard links, a link that loops, 
 
 ```sh
 blood test files      # the scanner, the tree, the lens and the keeper
-blood test window     # both sides of the window
+blood test window     # the three sides of the window
 ```
 
 - `files/scan_tests.blood` makes real folders in a temporary place: totals at depth, a hard link counted once and its owner removed, create, grow, rename, move, delete, a refused folder, and a listing with a dataless folder in it that must never be opened.
 - `files/lens_tests.blood` builds trees in memory: order, filters, sorting, and the path that walks the kept order.
 - `files/keep_tests.blood` runs the keeper with a real watcher on a temporary folder.
+- `files/text_tests.blood` checks the rules by name, the line search on made-up text, and the reader task on a temporary folder with a `.env`, a `node_modules`, a link, a picture and a file over 2 MB in it, each holding the word and none of them opened.
+- `window/all_tests.blood` checks the split of the box, the order of the list of both, Return on each kind of row, and that nothing is asked of the reader until `text:on` is in the box. One test runs the real reader and `carry_texts` on a temporary folder with no window.
 - `window/files_tests.blood` hands the Files side made-up answers and checks every key and button, the order of the permission folders, and a fresh read behind the shown tree. One test runs the two real tasks and `carry` on a temporary folder with no window.
 
 The pictures and the timings use `window/made_up.blood`, a made-up home folder of any size.
@@ -197,25 +247,40 @@ On a made-up million items, on an Apple Silicon laptop, from a message to the dr
 
 | What | Median | Slowest | |
 |---|---|---|---|
-| A key in the box, 27 keys typed | 3.2 ms | 8.4 ms | 1 of 27 over |
-| Erasing them | 3.0 ms | 6.0 ms | |
-| One letter that matches 650,000 names | 6.4 ms | 6.7 ms | |
-| A size button with a letter in the box | 7.5 ms | 8.2 ms | 2 of 6 over |
-| A kind button | 7.3 ms | 7.5 ms | |
+| A key in the box, 27 keys typed | 3.1 ms | 8.3 ms | 1 of 27 over |
+| Erasing them | 3.0 ms | 5.8 ms | |
+| One letter that matches 650,000 names | 6.9 ms | 7.4 ms | |
+| A size button with a letter in the box | 7.6 ms | 8.5 ms | 2 of 6 over |
+| A kind button | 7.4 ms | 7.9 ms | |
 | Down, held for 300 rows | 0.4 ms | 1.5 ms | |
-| A wheel step | 0.4 ms | 0.5 ms | |
-| Into a folder and out again | 1.1 ms | 1.6 ms | |
-| A change on disk, a folder showing | 0.3 ms | 1.0 ms | |
-| A change on disk, a search showing | 6.9 ms | 7.3 ms | |
+| A wheel step | 0.4 ms | 0.7 ms | |
+| Into a folder and out again | 1.0 ms | 1.2 ms | |
+| A change on disk, a folder showing | 0.3 ms | 1.2 ms | |
+| A change on disk, a search showing | 7.5 ms | 8.1 ms | 1 of 20 over |
+| Both: a key, with 87,000 files and 2,500 session matches | 7.3 ms | 7.7 ms | |
+| Both: Down, held for 300 rows | 0.4 ms | 1.3 ms | |
+| Both: 100 lines from inside files arrive | 0.5 ms | 0.5 ms | |
 | **The first key of a broad search** | 206 ms | | **misses**: sorts a million once |
-| **A click on a heading, broad search showing** | 45 to 300 ms | | **misses**: sorts a million by the new column |
-| **A second click on that heading** | 12.5 ms | | **misses** |
+| **Both: the first key** | 40 ms | | **misses**: sorts a million by date once |
+| **A click on a heading, broad search showing** | 47 to 296 ms | | **misses**: sorts a million by the new column |
+| **A second click on that heading** | 13.7 ms | | **misses** |
 
-The three misses are all the one full sort. It happens when a search has more than 20,000 matches and no order is kept yet for that column, and again after the tree has changed for a few seconds. Sorting by name is the slowest because names are compared letter by letter.
+The four misses are all the one full sort. It happens when a search has more than 20,000 matches and no order is kept yet for that column, and again after the tree has changed for a few seconds. Sorting by name is the slowest because names are compared letter by letter.
 
 The made-up names are built from about fifty words, so any word matches far more names than on a real disk. That makes these numbers a hard case, not a typical one.
 
+**Inside files** is timed on a folder you name, and prints numbers only:
+
+```sh
+blood run --release blood_search.window.bench.main -- --text FOLDER WORD
+```
+
+On a made-up folder of 20,000 text files, 400 MB in all, with the word in 196 of them: the first line after 10 ms, every file read in 0.8 s, and the window's own part of each turn under 0.1 ms. The files were in the Mac's memory already; from a cold disk the reading takes as long as the disk does.
+
 ## What it does not do
+
+- **It keeps no index of what is inside files.** Each search with Inside files on reads the files again, and a file that changes while its line is shown is not read again until the box changes.
+- **Inside files goes by the name.** Text in a file with an ending it does not know is not found. A secret in a file with an ordinary name is read like any other text: the rules keep out the usual places, not every place.
 
 - **It does not say what two clones share.** See the rules for sizes.
 - **It does not follow a folder it was refused.** Grant access later and press Cmd+R.
@@ -223,4 +288,4 @@ The made-up names are built from about fifty words, so any word matches far more
 - **Only the home folder.** `BLOOD_SEARCH_ROOT=/some/folder` shows another folder in its place, which is how it is tried on made-up folders.
 - **A folder's own few blocks are taken from its parent's listing** and not updated when only the folder itself grows.
 - **Case is ignored for ASCII letters only**, as on the Claude side.
-- **Nothing is deleted, moved or changed.** This is step one: seeing.
+- **Nothing is deleted, moved or changed.** It only looks.

@@ -1,11 +1,13 @@
 # blood-search
 
-A Mac window that answers two questions fast:
+A Mac window that answers three questions fast:
 
 - **Files: what takes the space?** Every file and folder under your home folder, biggest first, with folder sizes that include everything inside. Search by name, filter by size, and watch it follow the disk as things change.
 - **Claude: where was that conversation?** Search your past [Claude Code](https://code.claude.com/docs) sessions as you type, read the message, and get the command that resumes the session. The same search is also a Terminal tool, `blood-search WORDS`.
 
-Everything stays on your Mac. Nothing here uses the network, and the Files side only looks: it never reads what is inside a file, and never deletes, moves or changes one.
+- **Both: where is it, whatever it is?** One box finds files, folders and sessions together, and, when you turn that on, the lines inside your code and notes.
+
+Everything stays on your Mac. Nothing here uses the network, and it only looks: it never deletes, moves or changes a file. It reads names, sizes and dates, and opens a file to read what is inside only after you turn on Inside files.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/files-dark.png">
@@ -17,7 +19,12 @@ Everything stays on your Mac. Nothing here uses the network, and the Files side 
   <img alt="The Claude side of the Blood Search window: a search box, a chart of matches per day coloured by repo, a list of results, and the whole selected message on the right." src="docs/window-light.png">
 </picture>
 
-<sub>The files and sessions in the pictures are made up.</sub>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/both-dark.png">
+  <img alt="The Both side of the Blood Search window with json in the search box: two rows marked claude with the matching line of a session, then rows marked file with a name, the folders it is in, its size and its date." src="docs/both-light.png">
+</picture>
+
+<sub>The files, sessions and lines in the pictures are made up.</sub>
 
 > [!NOTE]
 > This is a personal project, not made or supported by Anthropic. It is written in [Blood](https://github.com/anomalyco/blood), a language that is early pre-alpha and changes often, so it builds with one exact Blood version. The Claude side reads Claude Code's session files, whose format is not documented and can change with any Claude Code release. The project was called claude-search before it could look at files: the old address still forwards here.
@@ -46,7 +53,7 @@ The first build downloads Blood's `ui`, `walk` and `watch` packages and takes a 
 open "Blood Search.app"      # or double-click it in Finder
 ```
 
-A switch at the top left chooses the side: **Files** (Cmd+1) or **Claude** (Cmd+2). Each side keeps its own text in the box. Cmd+D switches between light and dark, and Escape clears the box, or closes the window when the box is empty.
+A switch at the top left chooses the side: **Files** (Cmd+1), **Claude** (Cmd+2) or **Both** (Cmd+3). There is one search box, and it keeps its text when you switch. Cmd+D switches between light and dark, and Escape clears the box, or closes the window when the box is empty.
 
 ## Files
 
@@ -66,7 +73,8 @@ The window opens on Files and starts reading your home folder at once. Sizes fil
 - **The path line** under the box shows where you are. Click any folder in it to go there.
 - **Words** find every file and folder below the current one whose name has all of them, in any order and any case, each with the folders it is in.
 - **Sizes** are typed like words: `>1gb`, `<10mb`, `>500kb`. The buttons Any size, 100 MB+ and 1 GB+ write the same words. `>1gb` alone lists everything over a gigabyte, wherever it is.
-- **All, Files, Folders** keep one kind.
+- **All, Files, Folders** keep one kind. They write `type:files` or `type:folders` in the box, which you can type too.
+- **Last 7 days, Last 30 days** keep what changed since then, by writing `since:` and a date. `in:NAME` keeps what is inside a folder whose name has NAME.
 - **Click a heading** to sort by name, size, items inside or date changed. Click it again to turn the order round.
 - **Hidden files, `~/Library` and the insides of apps** are all included.
 - **The footer** shows how many items, the total, how long the read took, and how many folders were not read.
@@ -97,6 +105,46 @@ macOS asks before it lets any app list Desktop, Documents, Downloads, iCloud Dri
 ### Changes on disk
 
 The window follows the disk. When a file is made, grows, moves or goes away, its folder is listed again and every total above it changes, a second or two later. Nothing is scanned again for that. If macOS reports that it dropped changes, the window reads everything again behind what is shown.
+
+## Both
+
+Cmd+3 lists files, folders and Claude sessions together, from the same box. Each row says what it is in a small box at its left: **file**, **folder**, **claude**, or **text** for a line inside a file.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/inside-dark.png">
+  <img alt="The Both side with the Inside files button lit and text:on in the search box: rows marked text, each with a file name and line number, the matching line with the word in red, and the file's size and date." src="docs/inside-light.png">
+</picture>
+
+- **An empty box lists nothing.** Type a word, or click a filter.
+- **Newest first**, files by the date they changed and sessions by the date of the message. Click Name or Size and the files come first in that order, the sessions after them.
+- **Return does what the row's kind does:** opens a file, goes into a folder on the Files side, or copies the command that resumes a session. Cmd+Return and Cmd+C work on files and folders as on the Files side.
+- **The path line** still says which folder the files come from. Sessions do not live in folders, so they are listed whatever it says.
+
+What a word in the box means to each search:
+
+| In the box | Files and folders | Claude sessions |
+|---|---|---|
+| a word | in the name | in the message |
+| `>1gb`, `<10mb` | size on disk | left out |
+| `since:2026-12-01` | changed on or after | written on or after |
+| `in:NAME` | inside a folder named like that | in a repo named like that |
+| `type:files`, `type:folders` | that kind | left out |
+| `type:claude` | left out | everything |
+| `by:me`, `by:claude`, `repo:NAME` | left out | who wrote it, which repo |
+| `text:on` | also reads inside files | nothing |
+
+"Left out" only counts on the Both side. On the Files side, `by:me` in the box is simply not a files filter, and the other way round.
+
+### Inside files
+
+The **Inside files** button, or `text:on` typed in the box, also reads your code and notes for the words. It is off until you turn it on, and it goes off again when you clear the box or click the button a second time.
+
+- A file matches when **one line has every word**, in any case. The row shows that line, its number, and how many more lines match. Return opens the file.
+- Lines come **after everything found by name**, and arrive while the reading goes on. The footer counts the files read.
+- **What is read:** files whose name ends like code or notes (`.md`, `.txt`, `.json`, `.py`, `.blood` and about 65 more), up to 2 MB each, under the folder in the path line, and changed since the `since:` date if there is one.
+- **What is never opened:** anything in `node_modules`, `.git`, `build`, `dist`, `target` and folders like them; `Library` at the top of your home folder; apps and photo libraries; `.ssh`, `.aws`, `.gnupg` and folders like them; files named like secrets (`.env`, `id_rsa`, `*.pem`, `*.key`, and any name with `secret`, `password`, `credential` or `token` in it); links; and files kept only in iCloud.
+- A word of **one or two letters** is not read for. The reading starts a quarter of a second after the last key, and stops at 2,000 files with a match.
+- The file is read in memory and let go. **Nothing is written, kept or sent.**
 
 ## Claude
 
@@ -182,6 +230,7 @@ Lines that are not whole JSON (a session being written right now) are skipped an
 ## Privacy
 
 - **What the Files side reads:** the names, sizes, dates and flags of what is under your home folder, as macOS lists them. It never opens a file to read it. It keeps all of that in memory while the window is open and nowhere else.
+- **What Inside files reads:** nothing until you turn it on. Then it opens code and notes of up to 2 MB under the current folder, read-only, and keeps one line of each file that matches, in memory, until the box changes. It stays out of `Library`, build folders and anything named like a secret: see [Inside files](#inside-files) for the whole list.
 - **What the Claude side reads:** `~/.claude/projects` (your sessions) and `~/.claude/history.jsonl` (old prompts). The window also reads one key from `~/Library/Preferences/.GlobalPreferences.plist` to see whether the Mac is in dark mode.
 - **What it writes:** the Terminal tool writes only to the terminal. The window writes only to the clipboard, when you press Return on the Claude side or Cmd+C on the Files side. It never deletes, moves, renames or changes a file. Return on a file asks macOS to open it, which is the only time anything of yours is handed to another program. There is no index, no cache and no log. macOS keeps a small shader cache for the window, as it does for any app that draws with Metal.
 - **No network:** neither program is given a network layer, so nothing in them can open a socket. In Blood a function must list the services it uses, and `main` decides which exist. Files kept in iCloud are never downloaded: see [the two guards](docs/files.md#icloud-never-open-a-dataless-folder).
@@ -200,11 +249,12 @@ Prompts you typed stay in `history.jsonl` after their session is deleted. Those 
 ## Build and test
 
 ```sh
-blood test                          # 150 tests, all on made-up sessions and made-up folders
+blood test                          # 173 tests, all on made-up sessions and made-up folders
 blood check && blood lint
 ./tools/check-du.sh                 # the scanner against du, on made-up folders
 blood run blood_search.window.bench.main            # Claude side: timings on your own sessions, numbers only
-blood run blood_search.window.bench.main -- --files # Files side: timings on a made-up million items
+blood run blood_search.window.bench.main -- --files # Files and Both: timings on a made-up million items
+blood run blood_search.window.bench.main -- --text FOLDER WORD   # Inside files: numbers only, on a folder you name
 blood run blood_search.window.shots.main -- OUT     # pictures of the window, all made up
 ```
 
@@ -214,8 +264,8 @@ The folders:
 |---|---|
 | `claude/` | reading and searching Claude Code sessions |
 | `terminal/` | the `blood-search` command: its options and what it prints |
-| `files/` | reading folders and adding up their sizes, with no window in it |
-| `window/` | the app: state, actions, drawing, and both sides |
+| `files/` | reading folders and adding up their sizes, and reading inside files, with no window in it |
+| `window/` | the app: state, actions, drawing, and the three sides |
 | `tools/` | `make-app.sh` and `check-du.sh`; the timing and picture programs are in `window/tools/` |
 | `docs/` | how it works, and the pictures |
 
@@ -227,7 +277,7 @@ On a real history of about 150 MB, the window reads everything in about 20 ms at
 
 ## How it works
 
-[docs/files.md](docs/files.md) walks through the Files side in reading order, for someone learning Blood: how one call lists a folder with its sizes, how millions of things fit in flat arrays with every folder's total kept up to date, how folders are read on every core with no locks, how two background tasks and three channels keep the window from ever waiting for the disk, how changes are followed, and how the permission questions are handled.
+[docs/files.md](docs/files.md) walks through the Files side in reading order, for someone learning Blood: how one call lists a folder with its sizes, how millions of things fit in flat arrays with every folder's total kept up to date, how folders are read on every core with no locks, how two background tasks and three channels keep the window from ever waiting for the disk, how changes are followed, how the permission questions are handled, how one box feeds two searches, and how a third task reads inside files.
 
 [docs/how-it-works.md](docs/how-it-works.md) does the same for the Claude side and the Terminal tool: how one search runs, how the window keeps its state and handles messages, how the long list and the chart are drawn, how new sessions are picked up, how the filters work, and how it is tested without a screen.
 
@@ -238,13 +288,17 @@ On a real history of about 150 MB, the window reads everything in about 20 ms at
 - **Files: sorting a very broad search takes a fifth of a second for each million things**, once, when it first has more than 20,000 matches or you click a new heading.
 - **Files: clones are counted in full**, and a refused folder is left out until you allow it and press Cmd+R.
 - **Files: only the home folder**, and nothing on other disks.
+- **Both: sorted by name or size, sessions come after all the files**, so with many files they are far down. The Claude button shows them alone.
+- **Inside files: each search reads the files again.** There is no index. On a made-up 20,000 files of 400 MB that takes under a second; a bigger folder takes longer, and the first lines show while it goes on.
+- **Inside files: a file that changes while the list is shown is not read again** until the box changes.
+- **Inside files: the name decides.** Text in a file with an unknown ending is not found, and a secret in a file with an ordinary name is read like any other text.
+- **Filter words are not searchable.** A word that starts with `by:`, `repo:`, `since:`, `in:`, `type:` or `text:` is always read as a filter.
 
 - **Session format.** The rules for what counts as yours, Claude's, or injected text come from looking at Claude Code 2.1 session files. A new Claude Code version can add record types. The rules are all in `claude/transcript.blood`.
 - **Case.** Case is ignored for ASCII letters only.
 - **Bad lines.** A line is counted as bad when it does not start with `{` and end with `}`, or when it has every search word but fails to parse. A broken line without the words is never parsed, so it is not counted.
 - **Memory.** On a 150 MB history the window holds about 90 MB once it is idle, with a peak near 270 MB at start. Most of both is the `ui` package's own drawing memory: a window with no sessions at all peaks the same. See [Memory](docs/how-it-works.md#memory).
 - **Looking for new sessions** costs a listing of the session folders every two seconds: about 0.3 ms each time on that history, and no drawing unless something changed.
-- **Filter words are not searchable.** A word that starts with `by:`, `repo:` or `since:` is always read as a filter.
 - **The app is not signed for sharing.** `tools/make-app.sh` builds it for the Mac it runs on. Build it on each Mac that uses it.
 - **Dark mode** is read from a preferences file. If macOS stops keeping the key there, the window opens light and Cmd+D still works.
 - **The chart** counts messages, not sessions, by your local date. The four coloured repos are the busiest overall, so a search that only matches small repos is all gray.
