@@ -4,6 +4,8 @@ A walk through the code, in reading order, with the [Blood](https://github.com/a
 
 There are two programs in one workspace. The Terminal tool is the package at the top of the repo. The window is a second package in `window/` that depends on the first.
 
+This page covers the Terminal tool and the Claude side of the window. The Files side, which shows what takes the space on the disk, has its own page: [files.md](files.md).
+
 - [The Terminal tool](#the-terminal-tool)
 - [The window](#the-window)
 - [The title bar](#the-title-bar)
@@ -60,13 +62,14 @@ Read the files at the top of the repo in this order. Each has a `*_tests.blood` 
 
 Everything is in `window/`. Read in this order.
 
-1. **`main.blood`, top to `main`**: `Msg`, `State`, and the loop. This is the whole design.
-2. **`main.blood`, `on`**: what each message does to the state.
-3. **`main.blood`, `draw_window` down to `draw_footer`**: what the state looks like on screen.
+1. **`main.blood`, top to `main`**: `Msg`, `State`, and the loop. This is the whole design. The loop also carries the Files side's work, and the `Msg` cases marked "Files:" belong to it: [files.md](files.md) explains those.
+2. **`main.blood`, `on`**: what each message does to the state. It first takes what belongs to both sides, then lets the Files side take its messages when that side is shown (`on_files`), and the rest is the Claude side's.
+3. **`main.blood`, `draw_window` down to `draw_footer`**: what the state looks like on screen. The top line, the switch and the box, is shared. Below it one side or the other is drawn.
 4. **`corpus.blood`**: `Library` reads the sessions into memory and keeps up with them, `Corpus.search` searches them.
 5. **`chart.blood`**: the numbers behind the chart. Short, and plain Blood with no `ui` in it.
 6. **`main_tests.blood`**, **`chart_tests.blood`** and **`filter_tests.blood`**: the window driven without a screen. Good for seeing how the pieces meet.
 7. **`bench.blood`** and **`shots.blood`**: timing on your real sessions, and pictures over made-up ones.
+8. **`files_view.blood`**, **`files_tests.blood`** and **`made_up.blood`**: the Files side.
 
 ### Blood ideas in the window
 

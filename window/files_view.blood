@@ -87,6 +87,11 @@ pub struct Files {
     home_ns: u64 = 0,
     asked_ns: u64 = 0,
     asked_from_ns: u64 = 0,
+    /// When the last answer came in, and whether the reading has been
+    /// silent for a while: macOS may be asking about a folder that is not
+    /// on the list above.
+    heard_ns: u64 = 0,
+    silent: bool = false,
     /// False when changes on disk are not being followed.
     watching: bool = true,
     /// Changes were missed: what is shown may be wrong until a fresh read.
@@ -119,6 +124,15 @@ pub fn file_list(count: u64, view_h: f32) -> ui.VList {
     let heights: Vec<i64> = [ui.engine.units(FILE_ROW_H) for _ in 0..count]
     let heads: Vec<bool> = [false for _ in 0..count]
     ui.VList.from(count, 0, heights, heads, view_h, FILE_ROW_H * 4.0)
+}
+
+/// How long the reading of the home folder may be silent before the footer
+/// says so, in nanoseconds.
+const SILENT_NS: u64 = 3000000000
+
+/// The timer's turn: notes whether the reading has gone silent.
+pub fn Files.tick(mut files: Files, now_ns: u64) {
+    files.silent = files.step is .Home && since(now_ns, files.heard_ns) > SILENT_NS
 }
 
 /// True while something is being read: the window then takes answers in
@@ -159,6 +173,8 @@ pub fn Files.start(mut files: Files, now_ns: u64) {
     files.reading = files.last_id
     files.to_keeper.push(blood_search.files.Ask.Read { epoch: files.epoch, id: files.reading, path: files.home.clone(), anchor: 0, hold, careful: false })
     files.started_ns = now_ns
+    files.heard_ns = now_ns
+    files.silent = false
     files.first_ns = 0
     files.home_ns = 0
     files.asked_ns = 0
@@ -170,6 +186,8 @@ pub fn Files.start(mut files: Files, now_ns: u64) {
 /// screen may have changed.
 pub fn Files.take(mut files: Files, move note: blood_search.files.Note, now_ns: u64) -> bool {
     let wanted: Vec<u32> = []
+    files.heard_ns = now_ns
+    files.silent = false
     let took = if files.renewing {
         files.next.take(move note, files.epoch, mut wanted)
     } else {
@@ -698,6 +716,7 @@ pub fn files_notice(state: State) -> str {
     if !files.lens.asked.problem.is_empty() { return files.lens.asked.problem.clone() }
     if !state.notice.is_empty() { return state.notice.clone() }
     if files.step is .Asking { return "Waiting for your OK: ${files.asking.label}" }
+    if files.silent { return "Still reading: macOS may be asking you about a folder" }
     if files.stale && !files.busy() { return "Changes were missed: Cmd+R reads again" }
     if !files.watching { return "Changes are not followed: Cmd+R reads again" }
     ""

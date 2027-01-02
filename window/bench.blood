@@ -128,15 +128,6 @@ fn files_frames(count: u64) needs { ui.WindowHost, std.sys.Stdio } {
         typing.add(step(mut runner, mut state, .Typed { text: FILES_TYPED[0..end].clone() }))
     }
     say("  typing ${FILES_TYPED.len()} keys, key to drawn frame: ${typing.show()}")
-    for text in ["meadow report 2024 pdf >1mb", "meadow", "report", "e", "willow-holiday-2021-5.zip"] {
-        state.files.lens.query = text.clone()
-        let t0 = std.perf.now_ns()
-        state.files.lens.refresh(state.files.tree)
-        let t1 = std.perf.now_ns()
-        state.files.list = blood_search.window.file_list(state.files.lens.rows.len(), 500.0)
-        let t2 = std.perf.now_ns()
-        say("  parts for a ${text.len()}-letter box: rows ${blood_search.window.millis(t1 - t0)} ms (${state.files.lens.found} matches), list of ${state.files.lens.rows.len()} rows ${blood_search.window.millis(t2 - t1)} ms")
-    }
     let erasing = Spread {}
     for cut in 1..FILES_TYPED.len() {
         erasing.add(step(mut runner, mut state, .Typed { text: FILES_TYPED[0..FILES_TYPED.len() - cut].clone() }))

@@ -413,6 +413,14 @@ test "the switch changes sides and each side keeps its own box" {
 test "the timer runs only while something is being read" {
     let fake = Fake.files()
     assert fake.state.files.busy()
+    // A reading that says nothing for three seconds may be waiting on a
+    // question from macOS: the footer says so, until the next answer.
+    fake.state.files.tick(fake.state.files.heard_ns + 2000000000)
+    assert files_notice(fake.state) == ""
+    fake.state.files.tick(fake.state.files.heard_ns + 4000000000)
+    assert files_notice(fake.state) == "Still reading: macOS may be asking you about a folder"
+    fake.found(blood_search.files.NONE, 99, [])
+    assert files_notice(fake.state) == ""
     let read = Fake.files_read()
     assert !read.state.files.busy()
 }

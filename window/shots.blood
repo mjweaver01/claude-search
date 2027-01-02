@@ -1,7 +1,7 @@
 namespace blood_search.window.shots
 
 // Pictures of the window without a screen: the real renderer and fonts draw
-// into memory, over made-up sessions only.
+// into memory, over made-up sessions and a made-up home folder only.
 //   blood run blood_search.window.shots.main -- OUT_FOLDER
 // writes one PNG per step there. Add `--real --copy` to open the window on
 // the screen and put the made-up resume command on the real clipboard, the
@@ -111,6 +111,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         send(mut runner, mut state, .SortBy { column: .Size })
         state.files.step = .Asking
         state.files.asking = blood_search.window.Gated { path: "/Users/me/Documents", label: "Documents" }
+        send(mut runner, mut state, .Tick)
         shot(mut runner, mut state, out, "f5-waiting")
         0
     }
