@@ -9,8 +9,11 @@ namespace blood_search.window
 @derive(Copy, Eq, Show)
 pub struct Mixed {
     session: bool,
-    /// The entry in the files tree, or the index into `state.hits`.
+    /// The entry in the files tree, the index into `state.hits`, or for
+    /// a line inside a file the index into `state.texts.rows`.
     at: u32,
+    /// A line inside a file.
+    text: bool = false,
 }
 
 /// A column to sort by, and which way.
@@ -93,6 +96,11 @@ pub fn mix(mut state: State, keep: bool) {
             rows.push(Mixed { session: true, at: hit.to_u32() })
         }
     }
+    // Lines inside files come after everything found by name.
+    for i in 0..state.texts.rows.len() {
+        if rows.len() == limit { break }
+        rows.push(Mixed { session: false, at: i.to_u32(), text: true })
+    }
     state.all.rows = rows
     state.all.list = file_list(state.all.rows.len(), state.files.view_h)
     state.all.selected = 0
@@ -153,6 +161,8 @@ pub fn on_all(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option
             if row.session {
                 state.selected = row.at.to_u64()
                 copy(mut state)
+            } else if row.text {
+                state.files.open = mixed_path(state, row)
             } else if state.files.tree.is_dir(row.at) {
                 // A folder is gone into on the Files side, where its sizes are.
                 state.files.lens.here = row.at
@@ -167,7 +177,7 @@ pub fn on_all(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option
             if row.session {
                 state.notice = "A session is not a file: Return copies the command that resumes it"
             } else {
-                state.files.reveal = state.files.tree.path(row.at)
+                state.files.reveal = mixed_path(state, row)
             }
         }
         .CopyPath => {
@@ -176,7 +186,7 @@ pub fn on_all(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option
                 state.selected = row.at.to_u64()
                 copy(mut state)
             } else {
-                state.copy = state.files.tree.path(row.at)
+                state.copy = mixed_path(state, row)
             }
         }
         .Reload => {
@@ -188,6 +198,16 @@ pub fn on_all(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option
         other => return .Some(other),
     }
     .None
+}
+
+/// The entry in the tree of a row that is a file, a folder or a line in a file.
+pub fn mixed_entry(state: State, row: Mixed) -> u32 {
+    if row.text { state.texts.rows[row.at.to_u64()].entry } else { row.at }
+}
+
+/// The path of such a row.
+pub fn mixed_path(state: State, row: Mixed) -> str {
+    state.files.tree.path(mixed_entry(state, row))
 }
 
 /// The list of both, under the bar with the switch and the box.
@@ -233,6 +253,7 @@ fn draw_mixed_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
     let kind = ui.Style { radius: 4.0, font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(5.0, 1.0) }
     let kind_file = v.style(ui.Style { color: .Some(theme.muted), border: .Some(theme.border), border_w: 1.0, ..kind })
     let kind_claude = v.style(ui.Style { color: .Some(theme.bg), bg: .Some(theme.accent), ..kind })
+    let kind_text = v.style(ui.Style { color: .Some(theme.accent), border: .Some(theme.accent), border_w: 1.0, ..kind })
     let row = ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.05)) }
     let resting = v.style(row)
     let chosen = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.12)), ..row })
@@ -250,8 +271,9 @@ fn draw_mixed_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
             v.row_ix(i, ui.Box { h: .Fixed { pt: FILE_ROW_H }, pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: if i == state.all.selected { chosen } else { resting } }) { mut v =>
                 v.on_click(Msg.Pick { row: i })
                 v.row("kind", ui.Box { w: .Fixed { pt: KIND_W }, h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center }) { mut v =>
-                    v.row("box", ui.Box { w: .Hug, style: if it.session { kind_claude } else { kind_file } }) { mut v =>
-                        v.text("word", kind_word(state, it), if it.session { kind_claude } else { kind_file })
+                    let boxed = if it.session { kind_claude } else if it.text { kind_text } else { kind_file }
+                    v.row("box", ui.Box { w: .Hug, style: boxed }) { mut v =>
+                        v.text("word", kind_word(state, it), boxed)
                     }
                 }
                 v.row("what", ui.Box { h: .Fill, pad: ui.Insets.xy(4.0, 0.0), align: .Center, style: clipped }) { mut v =>
@@ -264,6 +286,18 @@ fn draw_mixed_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
                                 v.text("word", cut.word, found)
                                 v.text("after", cut.after, plain)
                             }
+                        } else if it.text {
+                            let hit = state.texts.rows[it.at.to_u64()]
+                            v.text("who", text_place(state, hit), muted)
+                            v.row("text", ui.Box { w: .Hug }) { mut v =>
+                                v.text("before", hit.line.before, plain)
+                                v.text("word", hit.line.word, found)
+                                v.text("after", hit.line.after, plain)
+                            }
+                            let more = more_lines(hit)
+                            if !more.is_empty() { v.text("more", more, muted) }
+                            let place = state.files.lens.where_is(state.files.tree, hit.entry)
+                            if !place.is_empty() { v.text("where", place, muted) }
                         } else {
                             v.text("name", shown_name(state.files.tree, it.at), if state.files.tree.is_dir(it.at) { strong } else { plain })
                             let note = tag_of(state.files.tree, it.at)
@@ -273,7 +307,7 @@ fn draw_mixed_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-                cell(mut v, "size", if it.session { "" } else { size_cell(state.files.tree, it.at) }, SIZE_W, plain)
+                cell(mut v, "size", if it.session { "" } else { size_cell(state.files.tree, mixed_entry(state, it)) }, SIZE_W, plain)
                 cell(mut v, "changed", mixed_date(state, it), CHANGED_W, muted)
             }
         }
@@ -288,7 +322,7 @@ fn draw_mixed_rows(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
 
 /// "claude", "folder" or "file".
 pub fn kind_word(state: State, row: Mixed) -> str {
-    if row.session { "claude" } else if state.files.tree.is_dir(row.at) { "folder" } else { "file" }
+    if row.session { "claude" } else if row.text { "text" } else if state.files.tree.is_dir(row.at) { "folder" } else { "file" }
 }
 
 /// "demo-shop · me" for the session match `hit`.
@@ -301,14 +335,15 @@ pub fn session_who(state: State, hit: u64) -> str {
 /// The date of a row on my clock: when a file changed, or when a message
 /// was written.
 pub fn mixed_date(state: State, row: Mixed) -> str {
-    if !row.session { return changed_cell(state.files, row.at) }
+    if !row.session { return changed_cell(state.files, mixed_entry(state, row)) }
     let message = state.corpus.messages[state.hits[row.at.to_u64()].message.to_u64()]
     date_of(std.i64.div_floor(message.local_ms, 86400000))
 }
 
 /// What the list says when it has no rows.
 pub fn all_empty_text(state: State) -> str {
-    if state.box.is_empty() { return "Type to find files, folders and Claude sessions together. Sizes (>1gb), since:2026-12-01, in:NAME and type:files narrow it down." }
+    if state.box.is_empty() { return "Type to find files, folders and Claude sessions together. Sizes (>1gb), since:2026-12-01, in:NAME and type:files narrow it down. Inside files reads code and notes for the words too." }
+    if state.texts.busy() { return "Nothing by name. Reading inside files…" }
     if !asks_files(state) && !asks_claude(state) { return "Add a word, or a filter that a file or a session can pass." }
     "Nothing matches."
 }
@@ -320,6 +355,7 @@ pub fn all_footer(state: State) -> str {
     let sessions = state.all.sessions_found
     let out = "${blood_search.files.count_text(files)} ${if files == 1 { "file or folder" } else { "files and folders" }} · ${blood_search.files.count_text(sessions)} in Claude sessions"
     if files + sessions > state.all.rows.len() { out.push(" · the first ${blood_search.files.count_text(state.all.rows.len())} shown") }
+    out.push(texts_footer(state.texts))
     if state.files.busy() { out.push(" · still reading folders…") }
     out
 }

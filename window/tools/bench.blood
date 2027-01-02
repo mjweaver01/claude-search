@@ -13,6 +13,10 @@ const TYPED: str = "claude search window parser"
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        if std.os.args().contains("--text") {
+            provide { blood_search.files.Kernel } { text(std.sys.Env.arg(1) ?? ".", std.sys.Env.arg(2) ?? "lighthouse") }
+            return 0
+        }
         if std.os.args().contains("--live") {
             provide { blood_search.files.Kernel } { live(std.sys.Env.arg(1) ?? ".") }
             return 0
@@ -290,4 +294,45 @@ fn live(root: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, blood_search.
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move gate_asks)
     std.sync.Channel.release(move notes)
+}
+
+/// The reading inside files with no window, on the folder `root`, for one
+/// word: numbers only, no name and no line.
+/// `blood run blood_search.window.bench.main -- --text FOLDER WORD`.
+fn text(root: str, word: str) needs { std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks, std.sys.Stdio } {
+    let files = blood_search.window.Files.new(root.clone())
+    let scan_started = std.perf.now_ns()
+    files.tree = blood_search.files.scan_all(root, [])
+    let scan_ns = std.perf.now_ns() - scan_started
+    let asks = std.sync.Channel.new<blood_search.files.TextAsk>(0)
+    let notes = std.sync.Channel.new<blood_search.files.TextNote>(0)
+    let texts = blood_search.window.Texts {}
+    let started = std.perf.now_ns()
+    texts.ask(true, [std.text.ascii_lower_str(word)], 0, started)
+    texts.due_ns = started
+    let first_ns: u64 = 0
+    let slowest_turn: u64 = 0
+    scope {
+        let reader = fork { blood_search.files.read_texts(asks, notes) }
+        while texts.busy() {
+            let turn = std.perf.now_ns()
+            loop {
+                let note = match notes.try_recv() {
+                    .Ok(note) => note,
+                    .Err(_) => break,
+                }
+                let _ = texts.take(move note)
+            }
+            let _ = texts.step(files, std.perf.now_ns())
+            for ask in move std.mem.take(mut texts.to_reader) { let _ = asks.send(move ask) }
+            slowest_turn = std.num.max(slowest_turn, std.perf.now_ns() - turn)
+            if first_ns == 0 && !texts.rows.is_empty() { first_ns = std.perf.now_ns() - started }
+            std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => break }
+        }
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move notes)
+    say("text: ${files.tree.len()} items listed in ${blood_search.window.millis(scan_ns)} ms, ${texts.read} files read inside, ${texts.rows.len()} with the word, first after ${blood_search.window.millis(first_ns)} ms, all in ${blood_search.window.millis(std.perf.now_ns() - started)} ms, slowest turn of the window's loop ${blood_search.window.millis(slowest_turn)} ms")
 }

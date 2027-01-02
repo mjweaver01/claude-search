@@ -72,6 +72,9 @@ fn draw_file_chips(state: State, theme: ui.Theme, mut v: ui.View<Msg>) {
         chip(mut v, "folders", "Folders", if asked.kind is .Folders { lit } else { off }, Msg.OnlyKind { kind: .Folders })
         // Sessions are a kind only where they are listed.
         if state.side is .All { chip(mut v, "claude", "Claude", if asked.nothing { lit } else { off }, Msg.Toggle { prefix: "type:", value: "claude" }) }
+        // Off until it is clicked: the one thing here that reads inside files.
+        v.spacer("before text", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        chip(mut v, "text", "Inside files", if state.parts.text { lit } else { off }, Msg.Toggle { prefix: "text:", value: "on" })
         // The date chips need today's date, which the main loop looks up.
         if state.today > 0 {
             v.spacer("before dates", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })

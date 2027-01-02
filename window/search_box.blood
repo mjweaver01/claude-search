@@ -10,7 +10,7 @@ namespace blood_search.window
 pub struct Asked { words: Vec<str> = [], filter: Filter = Filter {}, problem: str = "" }
 
 /// The filter words. Each is the Terminal tool's switch of the same name.
-const FILTER_WORDS: [str; 5] = ["by:", "repo:", "since:", "in:", "type:"]
+const FILTER_WORDS: [str; 6] = ["by:", "repo:", "since:", "in:", "type:", "text:"]
 
 /// Splits the box into words and filters. `by:me`, `by:claude`,
 /// `repo:NAME` and `since:2026-12-31` are filters; every other word must be
@@ -101,6 +101,7 @@ pub fn repo_word(move name: str) -> str {
 /// | `type:files|folders`  | that kind           | leaves sessions out |
 /// | `type:claude`         | leaves files out    | everything          |
 /// | `by:me`, `repo:NAME`  | leaves files out    | who spoke, which repo |
+/// | `text:on`             | also reads inside   | nothing             |
 ///
 /// "Leaves out" only counts where both are shown together. On the Files
 /// side a `by:me` in the box is simply not a files filter.
@@ -111,6 +112,8 @@ pub struct Parts {
     /// A filter in the box is one that no file can pass, or no session.
     no_files: bool = false,
     no_claude: bool = false,
+    /// `text:on` is in the box: files are read for the words as well.
+    text: bool = false,
 }
 
 pub fn split_box(text: str) -> Parts {
@@ -118,7 +121,9 @@ pub fn split_box(text: str) -> Parts {
     for word in text.split(" ") {
         if word.is_empty() { continue }
         let lower = std.text.ascii_lower_str(word)
-        if lower.starts_with("by:") || lower.starts_with("repo:") {
+        if lower.starts_with("text:") {
+            parts.text = lower == "text:on"
+        } else if lower.starts_with("by:") || lower.starts_with("repo:") {
             add_word(mut parts.claude, word)
             parts.no_files = true
         } else if blood_search.files.is_size_word(lower) {

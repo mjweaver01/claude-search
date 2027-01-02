@@ -32,7 +32,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         let asks = std.sync.Channel.new<blood_search.files.Ask>(0)
         let gate_asks = std.sync.Channel.new<blood_search.files.Ask>(0)
         let notes = std.sync.Channel.new<blood_search.files.Note>(NOTES_WAITING)
+        // A third task reads inside files, and only when that is turned on
+        // (files/text.blood). Its channels have no limit: it is handed a
+        // few files at a time and answers with at most a line for each.
+        let text_asks = std.sync.Channel.new<blood_search.files.TextAsk>(0)
+        let text_notes = std.sync.Channel.new<blood_search.files.TextNote>(0)
         scope {
+            let reader = fork { blood_search.files.read_texts(text_asks, text_notes) }
             let keeper = fork { blood_search.files.keep(home, GATHER_MS, asks, notes) }
             let gate = fork { blood_search.files.gate(gate_asks, notes, blood_search.files.GATE_TICKETS) }
             let _ = runner.send(mut state, .Main, .Started, on)
@@ -64,7 +70,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                 }
                 // More is waiting than one turn takes in: come round again
                 // soon, not after the long wait.
-                runner.set_idle_wait_ms(if took.more { 5 } else { 1000 })
+                if carry_texts(mut state, text_asks, text_notes) { let _ = runner.send(mut state, .Main, .TextGrew, on) }
+                runner.set_idle_wait_ms(if took.more { 5 } else if state.texts.busy() { 20 } else { 1000 })
                 // `on` cannot read files: it only notes what it wants. The
                 // reading happens here, between turns, and comes back as a Msg.
                 if state.reload {
@@ -102,12 +109,16 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             std.os.exit(0)
             std.sync.Channel.close(asks)
             std.sync.Channel.close(gate_asks)
+            std.sync.Channel.close(text_asks)
+            std.tasks.Task.join_ok(move reader)
             std.tasks.Task.join_ok(move keeper)
             std.tasks.Task.join_ok(move gate)
         }
         std.sync.Channel.release(move asks)
         std.sync.Channel.release(move gate_asks)
         std.sync.Channel.release(move notes)
+        std.sync.Channel.release(move text_asks)
+        std.sync.Channel.release(move text_notes)
         0
     }
 }
@@ -151,6 +162,23 @@ pub fn carry(mut files: Files, asks: std.sync.Channel<blood_search.files.Ask>, g
     for ask in move std.mem.take(mut files.to_keeper) { let _ = asks.send(move ask) }
     for ask in move std.mem.take(mut files.to_gate) { let _ = gate_asks.send(move ask) }
     out
+}
+
+/// One turn of the reading inside files: takes in what the reader found,
+/// then sends it the next few files. True when there is something new to
+/// show. Nothing here waits.
+pub fn carry_texts(mut state: State, asks: std.sync.Channel<blood_search.files.TextAsk>, notes: std.sync.Channel<blood_search.files.TextNote>) -> bool {
+    let changed = false
+    loop {
+        let note = match notes.try_recv() {
+            .Ok(note) => note,
+            .Err(_) => break,
+        }
+        if state.texts.take(move note) { changed = true }
+    }
+    if state.texts.step(state.files, std.perf.now_ns()) { changed = true }
+    for ask in move std.mem.take(mut state.texts.to_reader) { let _ = asks.send(move ask) }
+    changed
 }
 
 /// Opens the file in `state.files.open` the way a double-click in Finder

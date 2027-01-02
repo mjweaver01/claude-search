@@ -125,6 +125,21 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         shot(mut runner, mut state, out, "b3-both-by-size")
         send(mut runner, mut state, .Typed { text: "json type:claude" })
         shot(mut runner, mut state, out, "b4-both-claude-only")
+        // Lines inside files. No file is read for a picture: the lines
+        // the reader would send are made up here.
+        send(mut runner, mut state, .Typed { text: "zephyr-invoice deploy text:on" })
+        let _ = state.texts.step(state.files, state.texts.due_ns)
+        let walk = blood_search.files.TextWalk.under(state.files.tree, 0)
+        let picked: Vec<u32> = []
+        state.files.tree.texts(mut walk, 100000, 7, 0, mut picked)
+        for i in 0..picked.len() {
+            let line = blood_search.files.TextLine { line_no: (12 + i * 31).to_u32(), lines: (1 + i % 3).to_u32(), before: "made-up line $i: the ", word: "deploy", after: " of the zephyr-invoice service waits for the tests" }
+            let _ = state.texts.take(blood_search.files.TextNote.Line { id: state.texts.id, entry: picked[i], line })
+        }
+        let _ = state.texts.take(blood_search.files.TextNote.Done { id: state.texts.id, read: 412 })
+        state.texts.walk = blood_search.files.TextWalk {}
+        send(mut runner, mut state, .TextGrew)
+        shot(mut runner, mut state, out, "b5-inside-files")
         0
     }
 }

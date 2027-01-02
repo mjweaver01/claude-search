@@ -24,6 +24,10 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if state.side is .All { mix(mut state, true) }
             return
         }
+        .TextGrew => {
+            if state.side is .All { mix(mut state, true) }
+            return
+        }
         .Opened { problem } => {
             state.notice = problem
             return
@@ -92,6 +96,18 @@ pub fn set_box(mut state: State, move text: str) {
     state.query = state.parts.claude.clone()
     state.files.lens.query = state.parts.files.clone()
     state.notice = ""
+    // What to read inside files for, when that is on: the files search's
+    // words, for files that may still be listed.
+    let was_on = state.texts.asked
+    let asked = blood_search.files.read_box(state.parts.files, state.files.zone_s)
+    let inside = state.parts.text && !asked.nothing && !(asked.kind is .Folders)
+    state.texts.ask(inside, move asked.words, asked.since, std.perf.now_ns())
+    // The matching lines are listed with everything else, so turning the
+    // reading on from the Files side shows that list.
+    if inside && !was_on && state.side is .Files {
+        show_side(mut state, .All)
+        return
+    }
     renew(mut state)
 }
 

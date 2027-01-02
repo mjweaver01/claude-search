@@ -129,6 +129,8 @@ pub enum Msg {
     Tick,
     /// The main loop took in what was read: work the rows out again.
     Grew,
+    /// The reader found lines inside files, or finished some.
+    TextGrew,
     /// Files: Return on the selected row.
     OpenRow,
     /// Files: Cmd+Up, out of the current folder.
@@ -206,6 +208,7 @@ pub struct State {
     parts: Parts = Parts {},
     /// The list that holds files and sessions together (all.blood).
     all: All = All {},
+    texts: Texts = Texts {},
 }
 
 pub fn State.new(move claude_dir: str) -> State {
