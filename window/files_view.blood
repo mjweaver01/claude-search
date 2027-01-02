@@ -115,7 +115,7 @@ pub fn Files.new(move home: str) -> Files {
 }
 
 /// A list of `count` rows of the same height.
-fn file_list(count: u64, view_h: f32) -> ui.VList {
+pub fn file_list(count: u64, view_h: f32) -> ui.VList {
     let heights: Vec<i64> = [ui.engine.units(FILE_ROW_H) for _ in 0..count]
     let heads: Vec<bool> = [false for _ in 0..count]
     ui.VList.from(count, 0, heights, heads, view_h, FILE_ROW_H * 4.0)

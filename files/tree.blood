@@ -50,6 +50,7 @@ pub struct Tree {
     missing: Vec<u32> = [],
     /// The entry for each number the scanner gave a folder.
     tickets: Vec<u32> = [],
+    high_tickets: Vec<u32> = [],
     /// Every name of every file with more than one name, and which name
     /// each such file's space is counted under.
     hard: Vec<HardName> = [],
@@ -218,16 +219,30 @@ fn Tree.count_flags(mut tree: Tree, flags: u16, by: i64) {
     if (flags & (PENDING | HELD)) != 0 { tree.waiting = plus(tree.waiting, by) }
 }
 
+/// The scanner's numbers come from two ranges: the keeper counts up from
+/// 0 and the gate from HIGH_TICKETS. Each range has its own table, so a
+/// number is an index into a table no longer than the folders read.
+pub const HIGH_TICKETS: u32 = 0x80000000
+
 /// Says which entry the scanner's number `ticket` means.
 fn Tree.set_ticket(mut tree: Tree, ticket: u32, e: u32) {
+    if ticket >= HIGH_TICKETS {
+        let at = (ticket - HIGH_TICKETS).to_u64()
+        if tree.high_tickets.len() <= at { tree.high_tickets.reserve(at + 1 - tree.high_tickets.len()) }
+        while tree.high_tickets.len() <= at { tree.high_tickets.push(NONE) }
+        tree.high_tickets[at] = e
+        return
+    }
     while tree.tickets.len() <= ticket.to_u64() { tree.tickets.push(NONE) }
     tree.tickets[ticket.to_u64()] = e
 }
 
 /// The entry a listing is for, or NONE when that folder is gone.
 pub fn Tree.entry_of(tree: Tree, ticket: u32) -> u32 {
-    if ticket.to_u64() >= tree.tickets.len() { return NONE }
-    let e = tree.tickets[ticket.to_u64()]
+    let high = ticket >= HIGH_TICKETS
+    let at = if high { (ticket - HIGH_TICKETS).to_u64() } else { ticket.to_u64() }
+    if at >= (if high { tree.high_tickets.len() } else { tree.tickets.len() }) { return NONE }
+    let e = if high { tree.high_tickets[at] } else { tree.tickets[at] }
     if e != NONE && tree.has(e, DEAD) { NONE } else { e }
 }
 

@@ -2,6 +2,9 @@ namespace blood_search.window.bench
 
 // Timing on the real sessions: `blood run blood_search.window.bench.main`.
 // It prints numbers only, never any session text.
+//
+// `blood run blood_search.window.bench.main -- --files` times the Files
+// side on a made-up million items and reads nothing from the disk.
 
 const QUERIES: [str; 12] = ["e", "th", "the", "error", "blood", "function", "parser json", "claude search window", "a b c", "zzzzqqqq", "fix the test", "commit"]
 
@@ -10,6 +13,14 @@ const TYPED: str = "claude search window parser"
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        if std.os.args().contains("--live") {
+            provide { blood_search.files.Kernel } { live(std.sys.Env.arg(1) ?? ".") }
+            return 0
+        }
+        if std.os.args().contains("--files") {
+            files_frames(1000000)
+            return 0
+        }
         let home = blood_search.claude_home()
         measure(home, 1, true)
         frames(home, 1)
@@ -29,6 +40,7 @@ fn frames(home: str, times: u64)
     runner.set_quit_policy(.Explicit)
     runner.set_idle_wait_ms(0)
     let state = blood_search.window.State.new(home.clone())
+    state.on_files = false
     let _ = step(mut runner, mut state, .Started)
     state.reload = false
     state.corpus = blood_search.window.load(home, times)
@@ -87,6 +99,91 @@ fn frames(home: str, times: u64)
     let resize = Spread {}
     for i in 0..60 { resize.add(step(mut runner, mut state, .Resized { height: 680.0 - (i * 5).to_f32() })) }
     say("  files x$times, 60 heights: ${resize.show()}")
+}
+
+/// What gets typed on the Files side, one key at a time.
+const FILES_TYPED: str = "meadow report 2024 pdf >1mb"
+
+/// The Files side on `count` made-up items: from a key to the frame that
+/// shows its rows.
+fn files_frames(count: u64) needs { ui.WindowHost, std.sys.Stdio } {
+    let runner = ui.app.Runner.open_headless<blood_search.window.Win, blood_search.window.Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.Explicit)
+    runner.set_idle_wait_ms(0)
+    let state = blood_search.window.State.new("/made-up")
+    let _ = step(mut runner, mut state, .Resized { height: 680.0 })
+    let started = std.perf.now_ns()
+    state.files = blood_search.window.Files.made_up(count)
+    let tree = state.files.tree
+    say("made-up tree: ${tree.len()} items built in ${blood_search.window.millis(std.perf.now_ns() - started)} ms, ${(tree.len() * 48 + tree.names.len()) / 1000000} MB in the arrays and names")
+    let first = step(mut runner, mut state, .Grew)
+    say("  first frame of the home folder: ${blood_search.window.millis(first)} ms")
+    // The first key of a search puts every item in order once. Later keys
+    // walk that order.
+    let first_key = step(mut runner, mut state, .Typed { text: "r" })
+    say("  the first key of a search (sorts once): ${blood_search.window.millis(first_key)} ms, ${state.files.lens.found} matches")
+    let typing = Spread {}
+    for end in 1..=FILES_TYPED.len() {
+        typing.add(step(mut runner, mut state, .Typed { text: FILES_TYPED[0..end].clone() }))
+    }
+    say("  typing ${FILES_TYPED.len()} keys, key to drawn frame: ${typing.show()}")
+    for text in ["meadow report 2024 pdf >1mb", "meadow", "report", "e", "willow-holiday-2021-5.zip"] {
+        state.files.lens.query = text.clone()
+        let t0 = std.perf.now_ns()
+        state.files.lens.refresh(state.files.tree)
+        let t1 = std.perf.now_ns()
+        state.files.list = blood_search.window.file_list(state.files.lens.rows.len(), 500.0)
+        let t2 = std.perf.now_ns()
+        say("  parts for a ${text.len()}-letter box: rows ${blood_search.window.millis(t1 - t0)} ms (${state.files.lens.found} matches), list of ${state.files.lens.rows.len()} rows ${blood_search.window.millis(t2 - t1)} ms")
+    }
+    let erasing = Spread {}
+    for cut in 1..FILES_TYPED.len() {
+        erasing.add(step(mut runner, mut state, .Typed { text: FILES_TYPED[0..FILES_TYPED.len() - cut].clone() }))
+    }
+    say("  erasing them again: ${erasing.show()}")
+    let one = Spread {}
+    for text in ["e", "a", "o", ".", "-", "2", "e", "a"] { one.add(step(mut runner, mut state, .Typed { text: text.clone() })) }
+    say("  8 searches for one letter (${state.files.lens.found} matches for the last): ${one.show()}")
+    let sizes = Spread {}
+    for word in [">100mb", ">1gb", "", ">1gb", ">100mb", ""] { sizes.add(step(mut runner, mut state, .OnlySize { word: word.clone() })) }
+    say("  6 clicks on the size buttons with a letter in the box: ${sizes.show()}")
+    let kinds = Spread {}
+    for kind in [blood_search.files.Kind.Files, blood_search.files.Kind.Folders, blood_search.files.Kind.All] { kinds.add(step(mut runner, mut state, .OnlyKind { kind })) }
+    say("  3 clicks on the kind buttons: ${kinds.show()}")
+    let down = Spread {}
+    for _ in 0..300 { down.add(step(mut runner, mut state, .Move { by: 1 })) }
+    say("  holding Down for 300 rows of ${state.files.lens.rows.len()}: ${down.show()}")
+    let wheel = Spread {}
+    for _ in 0..200 { wheel.add(step(mut runner, mut state, .Wheel { dy: 37.0 })) }
+    say("  200 wheel steps: ${wheel.show()}")
+    let sorts = Spread {}
+    for column in [blood_search.files.Column.Name, blood_search.files.Column.Items, blood_search.files.Column.Changed, blood_search.files.Column.Size] {
+        let took = step(mut runner, mut state, .SortBy { column })
+        say("  a click on a heading with a search showing (puts every item in a new order): ${blood_search.window.millis(took)} ms")
+        sorts.add(step(mut runner, mut state, .SortBy { column }))
+    }
+    say("  the second click on each heading (turns the order round): ${sorts.show()}")
+    // A change on disk arrives while a search shows.
+    let grows = Spread {}
+    for _ in 0..20 {
+        state.files.tree.version += 1
+        grows.add(step(mut runner, mut state, .Grew))
+    }
+    say("  20 changes on disk taken in with a search showing: ${grows.show()}")
+    let _ = step(mut runner, mut state, .Typed { text: "" })
+    let moves = Spread {}
+    for _ in 0..6 {
+        moves.add(step(mut runner, mut state, .OpenRow))
+    }
+    for _ in 0..6 { moves.add(step(mut runner, mut state, .Up)) }
+    say("  6 folders down with Return and 6 back up: ${moves.show()}")
+    let idle = Spread {}
+    for _ in 0..20 {
+        state.files.tree.version += 1
+        idle.add(step(mut runner, mut state, .Grew))
+    }
+    say("  20 changes on disk taken in with a folder showing: ${idle.show()}")
 }
 
 /// Hands one message to `on`, draws, and says how long both took.
@@ -173,4 +270,33 @@ fn agrees(home: str, corpus: blood_search.window.Corpus, words: Vec<str>, found:
 
 fn say(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
+}
+
+/// The Files side's reading with no window, on the folder `root`: numbers
+/// only. `blood run blood_search.window.bench.main -- --live FOLDER`.
+fn live(root: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks, std.sys.Stdio } {
+    let asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+    let gate_asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+    let notes = std.sync.Channel.new<blood_search.files.Note>(4096)
+    scope {
+        let keeper = fork { blood_search.files.keep(root, 1000, asks, notes) }
+        let gate = fork { blood_search.files.gate(gate_asks, notes, blood_search.files.GATE_TICKETS) }
+        let files = blood_search.window.Files.new(root.clone())
+        let started = std.perf.now_ns()
+        files.start(started)
+        let turns: u64 = 0
+        while files.busy() {
+            let took = blood_search.window.carry(mut files, asks, gate_asks, notes)
+            turns += 1
+            if !took.more { let _ = try std.tasks.sleep(std.time.millis(5)) }
+        }
+        say("live: ${files.tree.len()} items, first answer after ${blood_search.window.millis(files.first_ns)} ms, read in ${blood_search.window.millis(files.home_ns)} ms, all in ${blood_search.window.millis(std.perf.now_ns() - started)} ms, $turns turns, ${files.tree.refused} not read")
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(gate_asks)
+        std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move gate)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move gate_asks)
+    std.sync.Channel.release(move notes)
 }

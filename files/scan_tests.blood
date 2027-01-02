@@ -337,3 +337,15 @@ test "sizes are written in units of 1000, like Finder" {
     assert count_text(999) == "999"
     assert count_text(1234567) == "1,234,567"
 }
+
+test "the gate's high numbers cost no more room than the keeper's low ones" {
+    let tree = Tree.new("/made-up")
+    tree.expect(GATE_TICKETS + 5, 0)
+    tree.expect(3, 0)
+    assert tree.entry_of(GATE_TICKETS + 5) == 0
+    assert tree.entry_of(3) == 0
+    assert tree.entry_of(GATE_TICKETS + 6) == NONE
+    assert tree.entry_of(GATE_TICKETS - 1) == NONE
+    assert tree.tickets.len() == 4
+    assert tree.high_tickets.len() == 6
+}

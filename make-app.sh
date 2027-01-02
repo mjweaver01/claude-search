@@ -43,6 +43,16 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Blood Search reads the names, sizes and dates of what is on your Desktop to show what takes the space. It never reads what is inside a file and never changes anything.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Blood Search reads the names, sizes and dates of what is in Documents to show what takes the space. It never reads what is inside a file and never changes anything.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Blood Search reads the names, sizes and dates of what is in Downloads to show what takes the space. It never reads what is inside a file and never changes anything.</string>
+    <key>NSFileProviderDomainUsageDescription</key>
+    <string>Blood Search reads the names, sizes and dates of what is in iCloud Drive and other cloud folders to show what takes the space. It downloads nothing, never reads what is inside a file and never changes anything.</string>
+    <key>NSAppDataUsageDescription</key>
+    <string>Blood Search reads the names, sizes and dates of the data other apps keep to show what takes the space. It never reads what is inside a file and never changes anything.</string>
 </dict>
 </plist>
 PLIST

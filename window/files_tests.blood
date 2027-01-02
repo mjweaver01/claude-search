@@ -442,3 +442,85 @@ test "dates, sizes and the words after a name" {
     assert shown_name(fake.state.files.tree, fake.entry("Projects")) == "Projects/"
     assert tag_of(fake.state.files.tree, fake.entry("big.mov")) == ""
 }
+
+/// Runs the main loop's Files work (`carry`) until `until` says stop or
+/// `wait_ms` pass.
+fn carry_until(mut files: Files, asks: std.sync.Channel<blood_search.files.Ask>, gate_asks: std.sync.Channel<blood_search.files.Ask>, notes: std.sync.Channel<blood_search.files.Note>, wait_ms: u64, until: |Files| -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.perf.now_ns() + wait_ms * 1000000
+    while std.perf.now_ns() < deadline {
+        let _ = carry(mut files, asks, gate_asks, notes)
+        if until(files) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// The whole Files side on a real, temporary, made-up folder: the two
+/// background tasks, the channels and `carry`, with no window. Returns what
+/// went wrong, or "".
+fn live(root: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, blood_search.files.Kernel, std.tasks.Tasks }
+{
+    let asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+    let gate_asks = std.sync.Channel.new<blood_search.files.Ask>(0)
+    let notes = std.sync.Channel.new<blood_search.files.Note>(64)
+    let problem = ""
+    scope {
+        let keeper = fork { blood_search.files.keep(root, 100, asks, notes) }
+        let gate = fork { blood_search.files.gate(gate_asks, notes, blood_search.files.GATE_TICKETS) }
+        problem = live_steps(root, asks, gate_asks, notes)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(gate_asks)
+        std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move gate)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move gate_asks)
+    std.sync.Channel.release(move notes)
+    problem
+}
+
+fn live_steps(root: str, asks: std.sync.Channel<blood_search.files.Ask>, gate_asks: std.sync.Channel<blood_search.files.Ask>, notes: std.sync.Channel<blood_search.files.Note>) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let files = Files.new(root.clone())
+    files.start(std.perf.now_ns())
+    // Documents is held back, read through the gate, and then counted.
+    let ok = carry_until(mut files, asks, gate_asks, notes, 20000) { (f: Files) -> bool => !f.busy() }
+    if !ok { return "the reading did not finish" }
+    let top = files.tree.entries[0]
+    if top.len != 5350 || top.items != 6 || files.tree.at_least(0) { return "the totals are wrong: ${top.len} bytes, ${top.items} items" }
+    if files.home_ns == 0 || files.first_ns == 0 { return "no times were kept" }
+    files.show()
+    if files.lens.rows.len() != 3 { return "the rows are wrong: ${files.lens.rows.len()}" }
+    // A file written inside Documents after it was let go is followed.
+    let wrote = try {
+        std.sys.Fs.write("$root/Documents/new.bin", Vec.filled<u8>(1000, 'x'))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote { return "could not write" }
+    ok = carry_until(mut files, asks, gate_asks, notes, 20000) { (f: Files) -> bool => f.tree.entries[0].len == 6350 }
+    if !ok { return "a new file in Documents was not seen: ${files.tree.entries[0].len}" }
+    // Cmd+R: a fresh tree behind the shown one, then in its place.
+    files.start(std.perf.now_ns())
+    if !files.renewing { return "the second reading shows at once" }
+    ok = carry_until(mut files, asks, gate_asks, notes, 20000) { (f: Files) -> bool => !f.busy() }
+    if !ok { return "the second reading did not finish" }
+    if files.tree.entries[0].len != 6350 || files.tree.entries[0].items != 7 { return "the second reading is wrong: ${files.tree.entries[0].len} bytes" }
+    ""
+}
+
+test "the whole Files side on a real made-up folder: read, gate, follow, read again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, blood_search.files.Kernel, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("window-files")?
+        let made = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all("$made/Documents/letters")?
+        std.sys.Fs.make_dir_all("$made/code")?
+        std.sys.Fs.write("$made/Documents/letters/one.txt", Vec.filled<u8>(4000, 'x'))?
+        std.sys.Fs.write("$made/code/main.blood", Vec.filled<u8>(1300, 'x'))?
+        std.sys.Fs.write("$made/top.txt", Vec.filled<u8>(50, 'x'))?
+        let root = std.sys.Fs.resolve(made)?
+        assert live(root) == ""
+    }
+}

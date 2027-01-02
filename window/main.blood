@@ -323,6 +323,7 @@ pub fn home_folder() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// What one turn of `carry` did.
+@derive(Copy)
 pub struct Carried { changed: bool = false, more: bool = false }
 
 /// One turn of the Files side's work: what the tasks read goes into the
@@ -371,7 +372,10 @@ pub fn open_out(mut runner: ui.app.Runner<Win, Msg>, mut state: State) needs { u
         let problem = try {
             ui.desktop.reveal_file(path)?
             ""
-        } catch { _ => "Could not show it in Finder" }
+        } catch {
+            ui.desktop.Error.Unsupported => "Finder cannot be reached from here",
+            ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => "Could not show it in Finder",
+        }
         let _ = runner.send(mut state, .Main, .Opened { problem }, on)
     }
 }
@@ -839,7 +843,7 @@ pub fn millis(ns: u64) -> str {
 /// services, so the tests can call it without a window.
 pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // What belongs to neither side or to both comes first.
-    let msg = match move msg {
+    let rest = match move msg {
         .Side { files } => {
             state.on_files = files
             state.notice = ""
@@ -858,13 +862,13 @@ pub fn on(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         other => other,
     }
     // The Files side takes its messages. The rest are the Claude side's.
-    let msg = if state.on_files {
-        let .Some(left) = on_files(mut state, move msg, mut cmds) else { return }
+    let mine = if state.on_files {
+        let .Some(left) = on_files(mut state, move rest, mut cmds) else { return }
         left
     } else {
-        msg
+        rest
     }
-    match move msg {
+    match move mine {
         .Started => {
             cmds.focus(box_id())
             state.reload = true

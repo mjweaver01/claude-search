@@ -63,6 +63,13 @@ struct Keeper {
     waiting: Vec<Reading> = [],
     /// Folders in which something changed, to list again.
     dirty: Set<str>,
+    /// Folders in which something changed while they waited for permission.
+    /// They are listed again when the window lets them go, so a change made
+    /// while macOS was asking, or just after the gate read the folder, is
+    /// not lost.
+    parked: Set<str>,
+    /// True when more changes were parked than are worth remembering.
+    parked_lost: bool = false,
     listings: Vec<Listing> = [],
     buf: std.bytes.Bytes,
 }
@@ -72,7 +79,7 @@ struct Keeper {
 pub fn keep(root: str, coalesce_ms: u64, asks: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>)
     needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
 {
-    let keeper = Keeper { root: root.clone(), disk_id: disk_of(root), dirty: Set.new<str>(), buf: std.bytes.Bytes.new() }
+    let keeper = Keeper { root: root.clone(), disk_id: disk_of(root), dirty: Set.new<str>(), parked: Set.new<str>(), buf: std.bytes.Bytes.new() }
     // The watcher starts before any reading, so nothing that changes
     // during the first scan is missed.
     let .Some(w) = open_watcher(root, coalesce_ms) else {
@@ -92,7 +99,8 @@ pub fn keep(root: str, coalesce_ms: u64, asks: std.sync.Channel<Ask>, notes: std
         // until something changes or the wait runs out.
         let wait = if busy || !keeper.dirty.is_empty() { 0 } else { IDLE_WAIT_MS }
         let _ = w.next_batch(mut events, wait) catch { std.sys.IoError { .. } => 0 }
-        if w.take_overflow(mut lost) > 0 || keeper.dirty.len() > TOO_MANY_CHANGES {
+        if w.take_overflow(mut lost) > 0 || keeper.dirty.len() > TOO_MANY_CHANGES || (keeper.parked_lost && keeper.held.is_empty()) {
+            keeper.parked_lost = false
             lost.clear()
             events.clear()
             keeper.dirty = Set.new<str>()
@@ -120,6 +128,8 @@ fn Keeper.take_asks(mut keeper: Keeper, asks: std.sync.Channel<Ask>) -> bool nee
                     keeper.epoch = epoch
                     keeper.waiting.clear()
                     keeper.dirty = Set.new<str>()
+                    keeper.parked = Set.new<str>()
+                    keeper.parked_lost = false
                     keeper.held = hold.clone()
                 }
                 if epoch == keeper.epoch {
@@ -129,7 +139,15 @@ fn Keeper.take_asks(mut keeper: Keeper, asks: std.sync.Channel<Ask>) -> bool nee
                     keeper.waiting.push(Reading { epoch, id, anchor, scan })
                 }
             }
-            .Ok(.Release { path }) => keeper.held.retain { kept => kept != path },
+            .Ok(.Release { path }) => {
+                keeper.held.retain { kept => kept != path }
+                // What changed in there while it was held is looked at now.
+                let still = Set.new<str>()
+                for parked in keeper.parked.items_view() {
+                    if is_under(parked, path) { let _ = keeper.dirty.insert(parked.clone()) } else { let _ = still.insert(parked.clone()) }
+                }
+                keeper.parked = still
+            }
             .Err(.Empty) => return true,
             .Err(.Closed) => return false,
         }
@@ -169,7 +187,11 @@ fn Keeper.list_changed(mut keeper: Keeper, notes: std.sync.Channel<Note>) needs 
     for path in move now {
         // A folder that waits for permission is left alone, and so is one
         // kept in iCloud.
-        if under_any(path, keeper.held) || is_cloud(path) { continue }
+        if under_any(path, keeper.held) {
+            if keeper.parked.len() < TOO_MANY_CHANGES { let _ = keeper.parked.insert(path) } else { keeper.parked_lost = true }
+            continue
+        }
+        if is_cloud(path) { continue }
         let listing = list_folder(path, 0, keeper.disk_id, mut keeper.buf)
         let _ = notes.send(Note.Changed { epoch: keeper.epoch, path, listing })
     }
@@ -229,7 +251,7 @@ pub fn gate(asks: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, first_ti
 
 /// The keeper's numbers start at 0 and the gate's here, so the two never
 /// give the same number to different folders.
-pub const GATE_TICKETS: u32 = 0x80000000
+pub const GATE_TICKETS: u32 = HIGH_TICKETS
 
 /// What taking in a note meant for the window.
 @derive(Copy, Eq, Show)

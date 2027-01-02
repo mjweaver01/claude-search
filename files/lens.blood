@@ -138,6 +138,13 @@ pub struct Lens {
     order: Vec<u32> = [],
     order_column: Column = .Size,
     order_seen: u64 = std.u64.MAX,
+    /// How many entries the tree had when `order` was made, and when that was.
+    order_count: u64 = 0,
+    order_ns: u64 = 0,
+    /// The names in lower case, byte for byte beside `tree.names`. The
+    /// tree only ever adds names at the end, so this is added to and never
+    /// made again.
+    lower: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// One bit per entry: set for the entries inside `scope_of`.
     scope: Vec<u64> = [],
     scope_of: u32 = NONE,
@@ -200,11 +207,15 @@ fn Lens.search(mut lens: Lens, tree: Tree) {
         }
     } else {
         let key = longest(words)
-        let names = tree.names.view_of()
+        lens.keep_lower(tree)
+        let names = lens.lower.view_of()
+        let word = std.bytes.of_str(words[key])
         let at: u64 = 0
         let e: u64 = 1
         while at < names.len {
-            at = blood_search.find_word(names, at, names.len, words[key])
+            // The words and these names are in lower case already, so the
+            // exact search, which is the fast one, finds any case.
+            at = std.bytes.find(names, at, names.len, word)
             if at >= names.len { break }
             while e < count && tree.name_at[e + 1].to_u64() <= at { e += 1 }
             if e >= count { break }
@@ -239,16 +250,32 @@ fn Lens.search(mut lens: Lens, tree: Tree) {
         lens.rows.truncate(ROW_LIMIT)
         return
     }
-    lens.keep_order(tree)
+    let exact = lens.keep_order(tree)
     let want = std.num.min(found, ROW_LIMIT)
     let total = lens.order.len()
     for i in 0..total {
         let e = lens.order[if lens.flipped { total - 1 - i } else { i }]
-        if bit(lens.hits, e.to_u64()) {
+        if e.to_u64() < count && bit(lens.hits, e.to_u64()) {
             lens.rows.push(e)
             if lens.rows.len() == want { break }
         }
     }
+    if exact { return }
+    // The order is a little old: things changed size since, and new ones
+    // are not in it. The rows it gave are still nearly the right ones.
+    // Add the new matches and put these few in their true order.
+    for e in lens.order_count..count {
+        if bit(lens.hits, e) { lens.rows.push(e.to_u32()) }
+    }
+    sort_entries(tree, mut lens.rows, lens.column, lens.flipped)
+    lens.rows.truncate(ROW_LIMIT)
+}
+
+/// Adds to `lower` the names the tree has gained since the last search.
+fn Lens.keep_lower(mut lens: Lens, tree: Tree) {
+    let names = tree.names.view_of()
+    if lens.lower.len() > names.len { lens.lower = std.bytes.Bytes.new() }
+    for i in lens.lower.len()..names.len { lens.lower.push_byte(std.text.ascii_lower(names[i])) }
 }
 
 /// The index of the longest word: the one that is found least often.
@@ -263,7 +290,7 @@ fn longest(words: [str]) -> u64 {
 /// True when every word but `skip` is in `names[from..to]`.
 fn has_others(names: [u8], from: u64, to: u64, words: [str], skip: u64) -> bool {
     for i in 0..words.len {
-        if i != skip && blood_search.find_word(names, from, to, words[i]) == to { return false }
+        if i != skip && std.bytes.find(names, from, to, std.bytes.of_str(words[i])) == to { return false }
     }
     true
 }
@@ -291,18 +318,36 @@ fn Lens.mark_scope(mut lens: Lens, tree: Tree) {
     }
 }
 
-/// Makes sure `order` holds every entry sorted by the current column, for
-/// the tree as it is now. This is the only place that sorts everything,
-/// and a key does not come here unless the tree changed since the last one.
-fn Lens.keep_order(mut lens: Lens, tree: Tree) {
-    if lens.order_seen == tree.version && lens.order_column == lens.column { return }
+/// An order older than this is made again when the tree has changed, in
+/// nanoseconds, and never sooner than ORDER_REST_NS after the last time.
+const ORDER_OLD_NS: u64 = 5000000000
+const ORDER_REST_NS: u64 = 2000000000
+
+/// Makes sure `order` holds the entries sorted by the current column. This
+/// is the only place that sorts everything, which takes a fifth of a second
+/// for a million, so it is not done for every change on disk: an order that
+/// is a little old is kept while the tree has grown by less than a
+/// twentieth since. True when the order is exactly right for the tree as it
+/// is now; false when the caller has to allow for its age.
+fn Lens.keep_order(mut lens: Lens, tree: Tree) -> bool {
+    let made = lens.order_count > 0 && lens.order_column == lens.column
+    if made && lens.order_seen == tree.version { return true }
+    let now = std.perf.now_ns()
+    if made {
+        let age = if now > lens.order_ns { now - lens.order_ns } else { 0 }
+        let grown = if tree.len() > lens.order_count { tree.len() - lens.order_count } else { 0 }
+        if age < ORDER_REST_NS || (age < ORDER_OLD_NS && grown <= lens.order_count / 20) { return false }
+    }
     lens.order_seen = tree.version
     lens.order_column = lens.column
+    lens.order_count = tree.len()
+    lens.order_ns = now
     lens.order.clear()
     for e in 1..tree.len() {
         if (tree.entries[e].flags & DEAD) == 0 { lens.order.push(e.to_u32()) }
     }
     sort_entries(tree, mut lens.order, lens.column, false)
+    true
 }
 
 /// One entry with the number it sorts by beside it, so sorting reads

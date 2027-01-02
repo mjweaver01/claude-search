@@ -7,6 +7,10 @@ namespace blood_search.window
 const TOP_FOLDERS: [str; 8] = ["Movies", "Projects", "Library", "Pictures", "Music", "Archive", "Games", "Notes"]
 const FOLDER_WORDS: [str; 12] = ["demo", "drafts", "build", "cache", "exports", "old", "shared", "assets", "logs", "backup", "src", "data"]
 const FILE_WORDS: [str; 12] = ["report", "holiday", "invoice", "render", "notes", "track", "scan", "backup", "photo", "video", "index", "draft"]
+
+/// Second words. Most names get one, so that a word is in a few names in
+/// a hundred, as on a real disk, and not in one name in twelve.
+const MORE_WORDS: [str; 40] = ["alpha", "berlin", "cello", "delta", "ember", "fjord", "garden", "harbor", "island", "jungle", "kettle", "lantern", "meadow", "nectar", "orchid", "pepper", "quartz", "river", "saddle", "timber", "umbra", "velvet", "willow", "xenon", "yonder", "zephyr", "amber", "birch", "copper", "dune", "eagle", "flint", "granite", "hazel", "ivory", "jasper", "koala", "lotus", "maple", "nickel"]
 const ENDINGS: [str; 10] = [".pdf", ".mov", ".png", ".txt", ".zip", ".log", ".blood", ".json", ".wav", ".db"]
 
 /// How many files and folders one made-up folder holds at most.
@@ -58,7 +62,9 @@ pub fn made_up_tree(count: u64) -> blood_search.files.Tree {
         }
         let files = std.num.min(if top { 6 } else { 1 + next(mut seed) % FILES_IN_A_FOLDER }, left - folders)
         for i in 0..files {
-            let name = "${FILE_WORDS[next(mut seed) % FILE_WORDS.len()]}-${2020 + next(mut seed) % 7}-$i${ENDINGS[next(mut seed) % ENDINGS.len()]}"
+            let second = next(mut seed) % (MORE_WORDS.len() + 8)
+            let first = if second < MORE_WORDS.len() { "${MORE_WORDS[second]}-" } else { "" }
+            let name = "$first${FILE_WORDS[next(mut seed) % FILE_WORDS.len()]}-${2020 + next(mut seed) % 7}-$i${ENDINGS[next(mut seed) % ENDINGS.len()]}"
             add_thing(mut listing, name, 0, made_up_size(mut seed), mut seed, 0)
         }
         made += folders + files

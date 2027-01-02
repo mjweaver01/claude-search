@@ -203,6 +203,31 @@ test "many matches come out in the same order as few" {
     for i in 0..ROW_LIMIT { assert lens.rows[i] == expected[29999 - i] }
 }
 
+test "a change right after a big search shows in its place without sorting everything again" {
+    let tree = Tree.new("/home")
+    let ticket: u32 = 0
+    let things: Vec<(str, u64)> = [("later/", 0)]
+    for i in 0..30000 { things.push(("file $i.dat", 1000 + i)) }
+    fill(mut tree, mut ticket, "/home", things)
+    let lens = Lens {}
+    typed(mut lens, tree, "FILE")
+    assert lens.found == 30000
+    let made_at = lens.order_ns
+    // A new match arrives, bigger than all, and one smaller than all.
+    fill(mut tree, mut ticket, "/home/later", [("File huge.dat", 999999), ("file tiny.dat", 1)])
+    lens.refresh(tree)
+    assert lens.found == 30002
+    // The order of everything was not made again for it.
+    assert lens.order_ns == made_at
+    assert tree.name(lens.rows[0]) == "File huge.dat"
+    assert tree.name(lens.rows[1]) == "file 29999.dat"
+    assert lens.rows.len() == ROW_LIMIT
+    // Turned round, the smallest is first.
+    lens.sort_by(tree, .Size)
+    assert tree.name(lens.rows[0]) == "file tiny.dat"
+    assert tree.name(lens.rows[1]) == "file 0.dat"
+}
+
 test "a length is shown beside the space on disk only when it says something" {
     assert !differs(8192, 5000, 1)
     assert differs(28672, 50000000, 1)
