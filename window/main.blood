@@ -221,7 +221,7 @@ fn list_of(count: u64, view_h: f32) -> ui.VList {
     ui.VList.from(count, 0, heights, heads, view_h, ROW_H * 4.0)
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc, std.sys.SystemProcess, blood_search.files.Kernel, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
@@ -251,7 +251,27 @@ pub fn main() -> u8 {
             let looked_ns = std.perf.now_ns()
             let shown_ns = std.perf.now_ns()
             let unseen = false
+            // `BLOOD_SEARCH_TIMES=1` prints one line of numbers each time a
+            // read ends: counts and times, never a name or a size.
+            let timed = std.sys.Env.var("BLOOD_SEARCH_TIMES") is .Some(_)
             while open {
+                // The Files side first, so its asks are on their way before
+                // the sessions are read: take in what was read, send out what
+                // to read next. The rows are worked out again a few times a
+                // second while a read runs, and at once when it ends.
+                let was_reading = state.files.busy()
+                let took = carry(mut state.files, asks, gate_asks, notes)
+                if was_reading && !state.files.busy() && timed { std.sys.Stdio.eprintln(times_line(state.files)) }
+                if took.changed { unseen = true }
+                let now = std.perf.now_ns()
+                if unseen && (!state.files.busy() || now - shown_ns >= SHOW_NS) {
+                    unseen = false
+                    shown_ns = now
+                    let _ = runner.send(mut state, .Main, .Grew, on)
+                }
+                // More is waiting than one turn takes in: come round again
+                // soon, not after the long wait.
+                runner.set_idle_wait_ms(if took.more { 5 } else { 1000 })
                 // `on` cannot read files: it only notes what it wants. The
                 // reading happens here, between turns, and comes back as a Msg.
                 if state.reload {
@@ -278,20 +298,6 @@ pub fn main() -> u8 {
                     let day = today()
                     if day != state.today { let _ = runner.send(mut state, .Main, .Today { day }, on) }
                 }
-                // The Files side: take in what was read, send out what to
-                // read next. The rows are worked out again a few times a
-                // second while a read runs, and at once when it ends.
-                let took = carry(mut state.files, asks, gate_asks, notes)
-                if took.changed { unseen = true }
-                let now = std.perf.now_ns()
-                if unseen && (!state.files.busy() || now - shown_ns >= SHOW_NS) {
-                    unseen = false
-                    shown_ns = now
-                    let _ = runner.send(mut state, .Main, .Grew, on)
-                }
-                // More is waiting than one turn takes in: come round again
-                // soon, not after the long wait.
-                runner.set_idle_wait_ms(if took.more { 5 } else { 1000 })
                 open_out(mut runner, mut state)
                 copy_out(mut runner, mut state)
                 clear_titlebar(mut runner, mut state)
@@ -320,6 +326,11 @@ pub fn main() -> u8 {
 pub fn home_folder() -> str needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("BLOOD_SEARCH_ROOT") ?? std.sys.Env.var("HOME") ?? "/"
     std.sys.Fs.resolve(home) catch { std.sys.IoError { .. } => home }
+}
+
+/// The numbers of a finished read, for `BLOOD_SEARCH_TIMES`.
+pub fn times_line(files: Files) -> str {
+    "blood-search files: ${files.tree.entries[0].items} items, first rows after ${millis(files.first_ns)} ms, home folder read in ${millis(files.home_ns)} ms, folders macOS asks about ${millis(files.asked_ns)} ms with waiting, ${files.tree.refused} folders not read, ${files.behind_button} behind the button, watching ${files.watching}"
 }
 
 /// What one turn of `carry` did.

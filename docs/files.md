@@ -191,6 +191,8 @@ The pictures and the timings use `window/made_up.blood`, a made-up home folder o
 blood run blood_search.window.bench.main -- --files
 ```
 
+To time a read of a real folder, start the window with `BLOOD_SEARCH_TIMES=1`: each time a read ends it prints one line of counts and times, and never a name or a size.
+
 On a made-up million items, on an Apple Silicon laptop, from a message to the drawn frame. The target was 8 ms.
 
 | What | Median | Slowest | |
